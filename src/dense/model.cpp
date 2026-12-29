@@ -37,6 +37,7 @@ void Arena::adopt(void* base, size_t bytes) {
 bool Arena::reserve(size_t bytes) {
     if (base_ && owned_) cudaFree(base_);
     owned_ = true;
+    overflowed_ = false;
     base_ = nullptr;
     size_ = used_ = 0;
     if (bytes == 0) return true;
@@ -51,7 +52,10 @@ bool Arena::reserve(size_t bytes) {
 
 void* Arena::take_bytes(size_t n) {
     const size_t at = (used_ + 255) & ~(size_t) 255;
-    if (at + n > size_) return nullptr;
+    if (at + n > size_) {
+        overflowed_ = true;
+        return nullptr;
+    }
     used_ = at + n;
     return base_ + at;
 }
@@ -910,7 +914,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.g = a.take<float>(W * g.n_ff);
     b.u = a.take<float>(W * g.n_ff);
     b.h = a.take<float>(W * g.n_ff);
-    if (g.attn_layers() > 0) b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, m->rows, g.n_head));
+    if (g.attn_layers() > 0) b.attn = a.take<float>(kernels::gqa_decode_scratch_floats(o.max_context, m->rows, g.n_head, g.head_dim));
     b.tok = a.take<int32_t>(W);
     b.pos = a.take<int32_t>(W * 3);
     b.cat = a.take<float>(W * 2 * H);
@@ -960,7 +964,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     }
     b.btab = a.take<BatchTable>(1);
     b.attn_kv = a.take<kernels::AttnSegKv>(std::max<size_t>(1, (size_t) m->n_attn) * W);
-    if (!b.bounds || !b.btab || !b.attn_kv) {
+    if (a.overflowed()) {
         err = o.arch + ": the decode scratch does not fit its arena";
         return nullptr;
     }

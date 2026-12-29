@@ -57,10 +57,12 @@ public:
     void rewind(size_t mark) { used_ = mark; }
     size_t mark() const { return used_; }
     size_t size() const { return size_; }
+    /// A take asked for more than was reserved and got nullptr: the size plan and the takes differ.
+    bool overflowed() const { return overflowed_; }
 private:
     uint8_t* base_ = nullptr;
     size_t size_ = 0, used_ = 0;
-    bool owned_ = true;
+    bool owned_ = true, overflowed_ = false;
 };
 
 /// A batch window's device table: per window segment its GDN state, its GDN row destinations, and shared attention segment geometry.
