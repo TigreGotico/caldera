@@ -670,8 +670,11 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         seg.cap = m.o.max_context;
         seg.causal = true;
         seg.q8 = prompt_cells(m, q8, pos + T, s);
-        kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, g.head_dim, &seg, 1, b.attn_split, m.o.max_context, b.ao, s,
-                                      false, nullptr);
+        const bool prompt_kernel = g.head_dim == 128 && g.sliding_window <= 0 && T > kNarrow &&
+                                   kernels::gqa_prompt_attn_128(b.qo, g.n_head, g.n_kv, pos, T, b.ao, s, seg.q8);
+        if (!prompt_kernel)
+            kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, g.head_dim, &seg, 1, b.attn_split, m.o.max_context, b.ao, s,
+                                          false, nullptr);
         if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
         chunk_residual(m, L.o, b.ao, AQ, T, s);
         if (L.o_bias) kernels::add_row_bias_bf16(residual(b), L.o_bias, T, H, s);
