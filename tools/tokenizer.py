@@ -87,14 +87,25 @@ TEKKEN_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
+# `pixtral` (Nemotron 3): o200k's case-aware split without the contractions and with one digit a piece, the regex of the
+# checkpoint's tokenizer.json (llama.cpp's PIXTRAL pre-type).
+PIXTRAL_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
 PRE_PATTERNS = {"joyai-llm": JOYAI_PATTERNS, "hy_v4": JOYAI_PATTERNS, "inkling2": INKLING2_PATTERNS,
                 "museglimmer": INKLING2_PATTERNS, "glm4": GLM4_PATTERNS, "glm5": GLM4_PATTERNS, "mistral5": TEKKEN_PATTERNS,
-                "tekken": TEKKEN_PATTERNS}
+                "tekken": TEKKEN_PATTERNS, "pixtral": PIXTRAL_PATTERNS}
 PRE_SOURCES = {"joyai-llm": "JOYAI_LLM", "hy_v4": "HY_V4", "inkling2": "GPT4O", "museglimmer": "GPT4O", "glm4": "CHATGLM4",
-               "glm5": "CHATGLM4", "mistral5": "TEKKEN", "tekken": "TEKKEN"}
+               "glm5": "CHATGLM4", "mistral5": "TEKKEN", "tekken": "TEKKEN", "pixtral": "PIXTRAL"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "museglimmer", "glm4", "glm5", "qwen4", "mistral5", "tekken"}   # qwen4: the qwen35 split, tiktoken-encoded
+IGNORE_MERGES = {"inkling2", "museglimmer", "glm4", "glm5", "qwen4", "mistral5", "tekken", "pixtral"}   # qwen4: the qwen35 split, tiktoken-encoded
 # SentencePiece-style BPE (its normalizer turns a space into U+2581, with byte fallback), as the engine's tokenizer runs it
 # for these models: a span between special tokens is one piece; a piece starts from its characters, each a one-character
 # entry or else its bytes' fallback tokens (<0xNN>, GGUF type 6), U+2581 read as a space; then the merges by rank
