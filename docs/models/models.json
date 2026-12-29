@@ -19,7 +19,7 @@
     {"id": "Qwen2.5-7B", "name": "Qwen2.5 7B", "type": "dense", "maxContext": 32768, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "index.md"},
     {"id": "Phi-4-14B", "name": "Phi-4 14B", "type": "dense", "maxContext": 16384, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "index.md"},
     {"id": "Mistral-7B", "name": "Mistral 7B", "type": "dense", "maxContext": 32768, "input": ["text"], "maxGpus": 1, "expertsInRam": false, "pack": null, "guide": "index.md"},
-    {"id": "Nemotron-H", "name": "Nemotron-H", "type": "moe", "maxContext": 131072, "input": ["text"], "maxGpus": 1, "expertsInRam": true, "pack": null, "guide": "index.md"},
+    {"id": "Nemotron-H", "name": "Nemotron-H", "type": "moe", "maxContext": 131072, "input": ["text"], "maxGpus": 1, "expertsInRam": true, "pack": "https://huggingface.co/ojas-consulting/Nemotron-Labs-Cascade-3-30B-A3B-NVFP4-Basalt", "guide": "nemotron-3.md"},
     {"id": "Qwen3-30B-A3B", "name": "Qwen3 30B A3B", "type": "moe", "maxContext": 40960, "input": ["text"], "maxGpus": 1, "expertsInRam": true, "pack": null, "guide": "index.md"},
     {"id": "Qwen3-235B-A22B", "name": "Qwen3 235B A22B", "type": "moe", "maxContext": 40960, "input": ["text"], "maxGpus": 8, "expertsInRam": true, "pack": null, "guide": "index.md"},
     {"id": "GPT-OSS-20B", "name": "GPT-OSS 20B", "type": "moe", "maxContext": 131072, "input": ["text"], "maxGpus": 1, "expertsInRam": true, "pack": null, "guide": "index.md"},

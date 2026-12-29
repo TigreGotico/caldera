@@ -112,6 +112,8 @@ int main(int argc, char** argv) {
 #endif
 #ifdef BASALT_MODEL_NEMOTRON_H
     expect("nemotron_h", true);
+    check(model::find_adapter("nemotron_h_moe") != nullptr, "nemotron_h registers alias");
+    ++built;
 #else
     expect("nemotron_h", false);
 #endif

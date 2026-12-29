@@ -146,7 +146,7 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch in ("llama_qwen3", "llama", "qwen3", "qwen2", "phi3", "mistral"):
         from serve.models.llama_qwen3 import LlamaQwen3
         return LlamaQwen3()
-    if arch == "nemotron_h":
+    if arch in ("nemotron_h", "nemotron_h_moe"):
         from serve.models.nemotron_h import NemotronH
         return NemotronH()
     if arch in ("qwen3_moe", "qwen3moe", "gpt_oss", "gpt-oss", "mixtral"):

@@ -1,162 +1,169 @@
-// src/models/nemotron_h/pack.cpp - Nemotron-H / Nemotron-3 pack metadata and pattern parser.
+// src/models/nemotron_h/pack.cpp - reads the Nemotron-H pack's meta section into a Pack.
 #include "models/nemotron_h/pack.hpp"
+#include "models/nemotron_h/meta.hpp"
 
-#include "basalt/model/pack_json.hpp"
+#include "basalt/artifact/gguf_reader.hpp"   // ggml_type_name, for what a pack's experts are
+
+#include <algorithm>
+#include <cstdlib>
+#include <sstream>
 
 namespace basalt::models::nemotron_h {
 namespace {
 
 using core::Json;
-using namespace basalt::model::pack_json;
 
-}  // namespace
+double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
 
-bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_ssm, int& n_attn, int& n_moe,
-                   std::string& err) {
-    blocks.clear();
-    n_ssm = 0;
-    n_attn = 0;
-    n_moe = 0;
-    if (pattern.empty()) {
-        err = "hybrid_override_pattern is empty";
-        return false;
-    }
-    blocks.reserve(pattern.size());
-    for (size_t i = 0; i < pattern.size(); ++i) {
-        const char c = pattern[i];
-        Block b;
-        b.layer = (int) i;
-        if (c == 'M') {
-            b.kind = LayerKind::Mamba2;
-            b.ssm_idx = n_ssm++;
-        } else if (c == '*') {
-            b.kind = LayerKind::Attention;
-            b.attn_idx = n_attn++;
-        } else if (c == '-') {
-            b.kind = LayerKind::Mlp;
-        } else if (c == 'E') {
-            b.kind = LayerKind::Moe;
-            b.moe_idx = n_moe++;
-        } else {
-            err = std::string("hybrid_override_pattern: layer ") + std::to_string(i) + " is '" + c +
-                  "' (expected M, *, -, or E)";
+// "layer up_type down_type offset blob" per line after a "# experts vN" header; layers without experts are absent.
+bool read_expert_layout(const core::ModelFile& file, int n_layers, std::vector<ExpertLayer>& out, std::string& err) {
+    std::vector<uint8_t> text;
+    if (!file.read("experts.layout", text, err)) return false;
+    std::istringstream in(std::string(text.begin(), text.end()));
+    std::string line;
+    int version = 0;
+    while (std::getline(in, line)) {
+        if (line.rfind("# experts v", 0) == 0) version = std::atoi(line.c_str() + 11);
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        long long l, gu, d, up = -1;
+        unsigned long long off, by;
+        if (!(ls >> l >> gu >> d >> off >> by) || l < 0 || l >= n_layers || (version >= 7 && !(ls >> up))) {
+            err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        blocks.push_back(b);
+        if (gu == 0 || d == 0) {
+            err = "experts.layout: layer " + std::to_string(l) + "'s experts are " + ggml_type_name((uint32_t) gu) + " (up) and " +
+                  ggml_type_name((uint32_t) d) + " (down); nemotron_h computes them in their packed formats";
+            return false;
+        }
+        if ((size_t) l >= out.size()) out.resize((size_t) l + 1);
+        out[(size_t) l] = {(int) gu, (int) d, off, by};
     }
     return true;
 }
+
+// A per-layer array of the geometry (the GGUF writes some keys as one number per layer): its largest value.
+int max_of(const Json* j) {
+    if (!j) return 0;
+    if (j->is_number()) return (int) j->num();
+    int m = 0;
+    if (j->is_array())
+        for (const Json& x : j->items) m = std::max(m, (int) x.num());
+    return m;
+}
+
+}  // namespace
 
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
-    if (!arch || !arch->is_string() || arch->s != "nemotron_h") {
-        err = path + ": not a nemotron_h pack";
+    if (!arch || !arch->is_string() || arch->s != kPackArch) {
+        err = path + ": not a Nemotron-H pack";
         return false;
     }
-    const Json* kv = meta.get("gguf_kv");
+    const Json* gj = meta.get("geometry");
     const Json* tj = meta.get("tensors");
-    if (!kv || !kv->is_object() || !tj || !tj->is_object()) {
-        err = path + ": meta has no gguf_kv / tensors";
+    if (!gj || !gj->is_object() || !tj || !tj->is_object()) {
+        err = path + ": meta has no geometry / tensors";
         return false;
     }
-    std::string missing;
-    auto k = [&](const std::string& s) {
-        const Json* j = kv->get("nemotron_h." + s);
-        if (!j && missing.empty()) missing = "nemotron_h." + s;
-        return j;
-    };
-    auto num = [&](const std::string& s) {
-        const Json* j = k(s);
-        return j && j->is_number() ? j->num() : 0.0;
-    };
-    auto opt = [&](const std::string& s, double d) { return num_or(kv->get("nemotron_h." + s), d); };
-
     Geometry& g = p.geo;
-    if (const Json* j = k("hybrid_override_pattern"); j && j->is_string()) g.pattern = j->s;
-    g.n_layers = (int) num("block_count");
-    g.n_embd = (int) num("embedding_length");
-    g.n_ff = (int) opt("feed_forward_length", 0.0);
-    g.n_vocab = (int) opt("vocab_size", 0.0);
-    if (g.n_vocab == 0) {
-        if (const Json* toks = kv->get("tokenizer.ggml.tokens"); toks && toks->is_array())
-            g.n_vocab = (int) toks->items.size();
-    }
-    g.context_length = (int64_t) opt("context_length", 131072.0);
+    std::vector<std::string> missing;
+    auto at = [&](const char* k) {
+        const Json* j = gj->get(k);
+        if (!j || !j->is_number()) {
+            missing.emplace_back(k);
+            return 0.;
+        }
+        return j->num();
+    };
+    auto opt = [&](const char* k, double d) { return num_or(gj->get(k), d); };
+    g.n_layers = (int) at("block_count");
+    g.n_embd = (int) at("embedding_length");
+    g.n_vocab = (int) at("vocab_size");
+    g.n_head = (int) at("attention.head_count");
+    g.ssm_conv = (int) at("ssm.conv_kernel");
+    g.ssm_state = (int) at("ssm.state_size");
+    g.ssm_groups = (int) at("ssm.group_count");
+    g.ssm_inner = (int) at("ssm.inner_size");
+    g.ssm_heads = (int) at("ssm.time_step_rank");
     g.rms_eps = (float) opt("attention.layer_norm_rms_epsilon", 1e-5);
-    g.n_head = (int) num("attention.head_count");
-    g.n_kv = (int) num("attention.head_count_kv");
-    g.head_dim = (int) opt("attention.key_length", 128.0);
-    g.ssm_state = (int) num("ssm.state_size");
-    g.ssm_groups = (int) num("ssm.group_count");
-    g.ssm_conv = (int) num("ssm.conv_kernel");
-    g.ssm_inner = (int) num("ssm.inner_size");
-    g.ssm_heads = (int) num("ssm.time_step_rank");
-    g.ssm_head_dim = g.ssm_heads > 0 ? (g.ssm_inner / g.ssm_heads) : 0;
-    g.dt_min = (float) opt("ssm.dt_min", 0.0);
-    g.dt_max = (float) opt("ssm.dt_max", 1e30);
-    g.n_expert = (int) opt("expert_count", 0.0);
-    g.n_used = (int) opt("expert_used_count", 0.0);
-    g.n_ff_exp = (int) opt("expert_feed_forward_length", 0.0);
-    g.n_ff_shared = (int) opt("expert_shared_feed_forward_length", 0.0);
-    g.n_latent = (int) opt("moe_latent_size", 0.0);
-    g.routed_scale = (float) opt("expert_weights_scale", 1.0);
-    if (const Json* j = kv->get("nemotron_h.norm_topk_prob")) g.norm_topk_prob = j->is_number() ? j->num() != 0 : j->b;
-
+    g.context_length = (int64_t) opt("context_length", 0);
+    g.n_head_kv = max_of(gj->get("attention.head_count_kv"));
+    g.head_dim = (int) opt("attention.key_length", g.n_head > 0 ? g.n_embd / g.n_head : 0);
+    g.n_ff = max_of(gj->get("feed_forward_length"));
+    g.n_expert = (int) opt("expert_count", 0);
+    g.n_used = (int) opt("expert_used_count", 0);
+    g.n_shared = (int) opt("expert_shared_count", 0);
+    g.n_ff_exp = (int) opt("expert_feed_forward_length", 0);
+    g.n_ff_shexp = (int) opt("expert_shared_feed_forward_length", g.n_ff_exp);
+    g.latent = (int) opt("moe_latent_size", 0);
+    g.expert_scale = (float) opt("expert_weights_scale", 1.0);
+    if (const Json* j = gj->get("expert_weights_norm"); j && j->type == Json::Type::Bool) g.expert_norm = j->b;
+    if (const Json* j = gj->get("layer_kinds"); j && j->is_string())
+        g.kinds = j->s;
+    else
+        missing.emplace_back("layer_kinds");
     if (!missing.empty()) {
-        err = path + ": meta.gguf_kv lacks " + missing;
+        err = path + ": meta.geometry lacks";
+        for (const std::string& k : missing) err += " " + k + ",";
+        err.pop_back();
         return false;
     }
-
-    int n_ssm = 0, n_attn = 0, n_moe = 0;
-    if (!parse_pattern(g.pattern, g.blocks, n_ssm, n_attn, n_moe, err)) return false;
-    g.n_moe = n_moe;
-
-    if (g.n_layers != (int) g.blocks.size() || g.n_embd <= 0 || g.n_vocab <= 0 || g.ssm_state <= 0 ||
-        g.ssm_state > 128 || g.ssm_groups <= 0 || g.ssm_heads <= 0 || (g.ssm_heads % g.ssm_groups) != 0 ||
-        g.ssm_head_dim <= 0 || g.ssm_conv != 4 || g.n_head <= 0 || g.n_kv <= 0 || (g.n_head % g.n_kv) != 0) {
-        err = path + ": unsupported nemotron_h geometry";
+    if (g.n_layers <= 0 || (int) g.kinds.size() != g.n_layers || g.kinds.find_first_not_of("ME*-") != std::string::npos) {
+        err = path + ": meta.geometry.layer_kinds '" + g.kinds + "' does not describe " + std::to_string(g.n_layers) + " layers";
         return false;
     }
-    if (g.n_moe > 0 && (g.n_expert <= 0 || g.n_used <= 0 || g.n_ff_exp <= 0)) {
-        err = path + ": nemotron_h MoE layers require expert_count, expert_used_count, expert_feed_forward_length";
+    if (g.ssm_heads <= 0 || g.ssm_inner % g.ssm_heads || g.ssm_groups <= 0 || g.ssm_heads % g.ssm_groups) {
+        err = path + ": the Mamba-2 geometry (" + std::to_string(g.ssm_heads) + " heads, " + std::to_string(g.ssm_inner) +
+              " inner, " + std::to_string(g.ssm_groups) + " groups) does not divide";
         return false;
     }
+    if (g.count('*') > 0 && (g.n_head_kv <= 0 || g.n_head % g.n_head_kv || g.head_dim <= 0)) {
+        err = path + ": the attention geometry (" + std::to_string(g.n_head) + " heads over " + std::to_string(g.n_head_kv) +
+              " KV heads of " + std::to_string(g.head_dim) + ") does not divide";
+        return false;
+    }
+    for (const char* k : {"expert_group_count", "expert_group_used_count"})
+        if (const Json* j = gj->get(k); j && j->is_number() && (int) j->num() != 1) {
+            err = path + ": " + k + " is " + std::to_string((int) j->num()) + "; nemotron_h selects its experts across all of them";
+            return false;
+        }
+    if (const Json* gk = meta.get("gguf_kv"))
+        if (const Json* t = gk->get("tokenizer.ggml.tokens"); t && (int) t->count != g.n_vocab) {
+            err = path + ": geometry vocab_size " + std::to_string(g.n_vocab) + " disagrees with the vocabulary's " +
+                  std::to_string(t->count) + " tokens";
+            return false;
+        }
 
-    p.tensors.clear();
-    const core::ModelFile::Section* gguf_sec = p.file.find("gguf");
     for (const auto& [name, t] : tj->members) {
         TensorRef r;
         r.name = name;
-        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
+        r.type = (int) num_or(t.get("type_id"), 0);
         if (const Json* sh = t.get("shape"))
-            for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
-        if (!gguf_sec || !t.get("offset")) {
-            err = path + ": tensor " + name + " has no place in the gguf section";
+            for (const Json& d : sh->items) r.shape.push_back(d.u64());
+        r.bytes = (uint64_t) num_or(t.get("bytes"), 0);
+        std::string section = "gguf";
+        if (const Json* s = t.get("section"); s && s->is_string()) section = s->s;
+        const core::ModelFile::Section* sec = p.file.find(section);
+        if (!sec) {
+            err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        r.offset = gguf_sec->offset + t.get("offset")->u64();
+        r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
-
-    p.experts.clear();
-    if (g.n_moe > 0) {
-        if (!p.file.find("experts")) {
-            err = path + ": missing experts section for MoE model";
-            return false;
-        }
+    if (g.count('E') > 0) {
         p.experts_range = p.file.range("experts");
-        const Json* el = meta.get("experts_layout");
-        if (el && el->is_array()) {
-            for (const Json& item : el->items) {
-                ExpertLayer ex;
-                ex.gu_type = (int) num_or(item.get("gu_type"), 0.0);
-                ex.d_type = (int) num_or(item.get("d_type"), 0.0);
-                ex.offset = (uint64_t) num_or(item.get("offset"), 0.0);
-                ex.blob_bytes = (uint64_t) num_or(item.get("blob_bytes"), 0.0);
-                p.experts.push_back(ex);
+        if (!read_expert_layout(p.file, g.n_layers, p.experts, err)) return false;
+        for (int l = 0; l < g.n_layers; ++l) {
+            const bool listed = l < (int) p.experts.size() && p.experts[(size_t) l].blob_bytes != 0;
+            if (listed != (g.kind(l) == 'E')) {
+                err = path + ": layer " + std::to_string(l) + " is '" + std::string(1, g.kind(l)) + "' but the experts.layout " +
+                      (listed ? "lists" : "does not list") + " it";
+                return false;
             }
         }
     }

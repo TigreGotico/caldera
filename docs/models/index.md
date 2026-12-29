@@ -33,6 +33,9 @@ answers and what it does not is on its [page](glm-5-3-flash.md), in
 the engine measured against llama.cpp over the same IQ1_S bytes, and what its expert tier does to the
 reproducibility of any measurement in this table.
 
+[Nemotron 3](nemotron-3.md) (`nemotron_h`: Mamba-2, attention and mixture-of-experts layers) runs on one card with
+its experts in RAM and VRAM.
+
 [Mistral 5 Nano Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (`mistral5`) supports
 text chat over HTTP. The server uses the Tekken v15 instruct format without needing a Jinja template in the pack.
 Set `reasoning_effort` to `low`, `high` (the default), or `max`; thinking cannot be disabled. This dialect does not
