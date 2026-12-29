@@ -32,6 +32,7 @@ void Arena::adopt(void* base, size_t bytes) {
     size_ = bytes;
     used_ = 0;
     owned_ = false;
+    overflowed_ = false;
 }
 
 bool Arena::reserve(size_t bytes) {
@@ -723,7 +724,7 @@ bool Model::ensure_chunk(std::string& err) {
     b.g = pre_arena.take<float>(T * gg.n_ff);
     b.u = pre_arena.take<float>(T * gg.n_ff);
     b.h = pre_arena.take<float>(T * gg.n_ff);
-    if (!b.h || !b.x) {
+    if (pre_arena.overflowed()) {
         err = o.arch + ": the prompt workspaces do not fit their arena";
         return false;
     }
