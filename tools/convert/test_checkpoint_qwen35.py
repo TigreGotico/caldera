@@ -68,7 +68,7 @@ def q8_values(blob: bytes, rows: int, cols: int):
 class Fixture:
     """Writes the checkpoint and keeps the values it holds."""
 
-    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False):
+    def __init__(self, d: Path, extra: dict | None = None, ct: bool = False, v_heads: int = S.GDN_V_HEADS):
         self.ct = ct                            # compressed-tensors: every projection NVFP4, the head BF16
         self.rng = np.random.default_rng(7)
         self.v: dict[str, np.ndarray] = {}      # BF16 / F32 tensors as float32
@@ -76,6 +76,8 @@ class Fixture:
         self.fp4: dict[str, tuple] = {}         # name -> (codes, scales, weight_scale_2)
         self.tens: dict = {}
         r = self.rng
+        VALUE = v_heads * S.GDN_HEAD
+        QKV = 2 * S.GDN_K_HEADS * S.GDN_HEAD + VALUE
         HD = 128 if ct else globals()["HD"]      # NVFP4 planes need the k / v rows in 128s
         P = "model.language_model."
         L0, L1, M = P + "layers.0.", P + "layers.1.", "mtp.layers.0."
@@ -92,11 +94,11 @@ class Fixture:
         self.proj(L0 + "linear_attn.out_proj.weight", (H, VALUE))
         for n in ("in_proj_a", "in_proj_b"):
             if ct:
-                self.fp4w(L0 + f"linear_attn.{n}.weight", 48, H)
+                self.fp4w(L0 + f"linear_attn.{n}.weight", v_heads, H)
             else:
-                self.bf(L0 + f"linear_attn.{n}.weight", (48, H))
-        self.bf(L0 + "linear_attn.A_log", (48,))
-        self.bf(L0 + "linear_attn.dt_bias", (48,))
+                self.bf(L0 + f"linear_attn.{n}.weight", (v_heads, H))
+        self.bf(L0 + "linear_attn.A_log", (v_heads,))
+        self.bf(L0 + "linear_attn.dt_bias", (v_heads,))
         self.bf(L0 + "linear_attn.conv1d.weight", (QKV, 1, 4))
         self.bf(L0 + "linear_attn.norm.weight", (128,))
         for n, rows, cols in (("gate_proj", FF, H), ("up_proj", FF, H), ("down_proj", H, FF)):
@@ -152,7 +154,7 @@ class Fixture:
             self.tens[k] = v
         write_safetensors(d / "model-00001-of-00001.safetensors", self.tens)
         cfg = {"architectures": ["Qwen3_5ForConditionalGeneration"], "image_token_id": 11, "video_token_id": 10,
-               "vision_start_token_id": 15, "text_config": dict(TEXT_CONFIG, head_dim=HD), "vision_config": VISION_CONFIG}
+               "vision_start_token_id": 15, "text_config": dict(TEXT_CONFIG, head_dim=HD, linear_num_value_heads=v_heads), "vision_config": VISION_CONFIG}
         (d / "config.json").write_text(json.dumps(cfg))
         (d / "generation_config.json").write_text(json.dumps({"top_k": 20, "top_p": 0.95, "temperature": 0.6}))
         (d / "README.md").write_text("---\nlicense: apache-2.0\nbase_model:\n- Qwen/Qwen3.8-27B\n---\n# card\n")
@@ -514,6 +516,37 @@ def nvfp4_dequant(codes: np.ndarray, sc: np.ndarray) -> np.ndarray:
     v = np.empty((codes.shape[0], codes.shape[1] * 2), np.float64)
     v[:, 0::2], v[:, 1::2] = Q.E2M1[codes & 15], Q.E2M1[codes >> 4]
     return v * np.repeat(E4M3[sc], 16, axis=1)
+
+
+@needs_regex
+class Qwen35ValueHeads32Test(unittest.TestCase):
+    """32 value heads on the 16 key heads: every tensor with value heads in the GGUF order."""
+
+    def test_reorder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / "ck").mkdir()
+            fx = Fixture(t / "ck", v_heads=32)
+            r = subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(t / "ck"), "--out",
+                                str(t / "x.basalt"), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            p = Pack(t / "x.basalt", t)
+        # GGUF value head r * 16 + k is checkpoint head k * 2 + r
+        heads = np.array([k * 2 + r for r in range(2) for k in range(16)])
+        rows = (heads[:, None] * 128 + np.arange(128)).reshape(-1)
+        qkv = np.concatenate([np.arange(4096), 4096 + rows])
+        L = "model.language_model.layers.0.linear_attn."
+        for name, src, pick in (("attn_qkv", "in_proj_qkv", lambda c: c[qkv]), ("attn_gate", "in_proj_z", lambda c: c[rows]),
+                                ("ssm_out", "out_proj", lambda c: c[:, rows])):
+            codes = np.ascontiguousarray(pick(fx.fp8[L + src + ".weight"][0]))
+            self.assertEqual(p.meta["tensors"][f"blk.0.{name}.weight"]["shape"], [codes.shape[1], codes.shape[0]])
+            self.assertEqual(p.raw(f"blk.0.{name}.weight"), codes.tobytes(), name)
+        for name, src in (("ssm_alpha", "in_proj_a"), ("ssm_beta", "in_proj_b")):
+            np.testing.assert_array_equal(p.bf16(f"blk.0.{name}.weight"), fx.v[L + src + ".weight"][heads])
+        np.testing.assert_array_equal(p.f32("blk.0.ssm_dt.bias"), fx.v[L + "dt_bias"][heads])
+        np.testing.assert_array_equal(p.f32("blk.0.ssm_a"),
+                                      (-np.exp(fx.v[L + "A_log"].astype(np.float64))).astype(np.float32)[heads])
+        np.testing.assert_array_equal(p.f32("blk.0.ssm_conv1d.weight"), fx.v[L + "conv1d.weight"][:, 0, :][qkv])
 
 
 @needs_regex

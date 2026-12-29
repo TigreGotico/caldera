@@ -106,6 +106,8 @@ int run(int E, int hk, int hv, bool bench) {
     std::printf("n_embd %d, %d value heads, 1-%d rows: max abs %.2e, max rel %.2e, %zu of the recurrence's gates differ: %s\n", E,
                 hv, T, worst, worst_rel, differ, fails || differ ? "FAIL" : "ok");
     if (bench) {
+        for (int i = 0; i < 20000; ++i) dec_gdn_gates(a, T, gates, s);   // the card's clock up
+        cudaStreamSynchronize(s);
         for (int n : {1, 4, T}) {
             const auto t0 = std::chrono::steady_clock::now();
             for (int i = 0; i < 500; ++i) dec_gdn_gates(a, n, gates, s);

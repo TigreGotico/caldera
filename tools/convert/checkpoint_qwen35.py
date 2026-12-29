@@ -1,5 +1,5 @@
 """A whole qwen35 pack (Qwen3.5-family dense hybrid: GDN and gated attention layers, dense SwiGLU) straight from an
-NVFP4 checkpoint, for tools/convert/convert.py: NVIDIA Model Optimizer's (as nvidia/Qwen3.8-27B-NVFP4: weight,
+NVFP4 or a BF16 checkpoint, for tools/convert/convert.py. NVFP4: NVIDIA Model Optimizer's (as nvidia/Qwen3.8-27B-NVFP4: weight,
 weight_scale, weight_scale_2) or compressed-tensors' (as QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4: weight_packed,
 weight_scale, weight_global_scale, its reciprocal the tensor scale).
 
@@ -13,9 +13,9 @@ weight_scale, weight_global_scale, its reciprocal the tensor scale).
                         a BF16 head: rounded once to F8_E4M3 rows, each row's FP32 scale its amax / 448 as
                           `output.scale` (F32 [rows]), the codes to nearest; with --head nvfp4 to NVFP4_PLANES (per
                           16 values the UE4M3 scale of least squared error, tensor scale amax / (6 x 448))
-                        BF16 projections (the drafter's): Q8_0
+                        BF16 projections (the drafter's, or all of a BF16 checkpoint's): Q8_0
                         norms F32 with the offset "+1" folded in (exact), the GDN gated norm as stored
-                        GDN value heads in the GGUF order (value head h meets key head h % 16)
+                        GDN value heads in the GGUF order (value head h meets key head h % 16; 32 or 48 value heads)
                         a / b projections, token embedding: BF16 as stored (NVFP4 a / b: their values rounded once
                           to BF16, as the GDN kernels read them)
   vision/mmproj       the vision tower as llama.cpp's clip GGUF (projector qwen3vl_merger), BF16 / F32 as stored
