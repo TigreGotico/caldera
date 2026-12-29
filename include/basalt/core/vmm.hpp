@@ -29,6 +29,8 @@ bool release_range(uint8_t* va, uint64_t bytes);
 /// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the
 /// memory and nothing was allocated or mapped; any other failure may leave the range in an unknown state.
+/// On HIP a map (`map_handle` too) takes about 0.1 ms more and waits for the work already on the device's streams: it makes
+/// the card drop the range's earlier address translations.
 unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
 /// Unmaps what `map` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
