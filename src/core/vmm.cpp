@@ -66,10 +66,12 @@ int current_device() {
 
 // hipMemMap and hipMemUnmap change the page tables, and the compute queues can go on with the address translations of an
 // earlier mapping for a while: a kernel then reads or writes the released pages (tests/core/vmm_remap_test.cpp). Mapping and
-// freeing a pinned page goes through the compute driver, which flushes the queues' translations first.
+// freeing a pinned page goes through the compute driver, which flushes the queues' translations first. The page is uncached
+// so that the runtime does not serve it from a block it already mapped, which makes no driver call. The free waits for the
+// work already on the device's streams.
 bool flush_translations() {
     void* p = nullptr;
-    if (hipHostMalloc(&p, 4096, 0) == hipSuccess && hipHostFree(p) == hipSuccess) return true;
+    if (hipHostMalloc(&p, 4096, hipHostMallocUncached) == hipSuccess && hipHostFree(p) == hipSuccess) return true;
     (void) hipGetLastError();
     return false;
 }
@@ -179,6 +181,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
                           (unsigned long long) bytes);
         (void) hipMemUnmap(va, (size_t) bytes);
         (void) hipMemRelease(h);
+        (void) hipGetLastError();
         return 0;
     }
     return reinterpret_cast<uintptr_t>(h);
@@ -219,9 +222,12 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
         (void) hipGetLastError();
         return false;
     }
-    if (const hipError_t r = set_rw_access(va, bytes, current_device()); r == hipSuccess && flush_translations()) return true;
-    else basalt::log::warn("basalt memory", "hipMemSetAccess(handle) or its flush failed: %s (%d) for %llu B at %p",
-                           hipGetErrorString(r), (int) r, (unsigned long long) bytes, (void*) va);
+    if (const hipError_t r = set_rw_access(va, bytes, current_device()); r != hipSuccess)
+        basalt::log::warn("basalt memory", "hipMemSetAccess(handle) failed: %s (%d) for %llu B at %p",
+                          hipGetErrorString(r), (int) r, (unsigned long long) bytes, (void*) va);
+    else if (flush_translations()) return true;
+    else basalt::log::warn("basalt memory", "the card's address translations could not be flushed after a map of %llu B at %p",
+                           (unsigned long long) bytes, (void*) va);
     (void) hipMemUnmap(va, (size_t) bytes);
     (void) hipGetLastError();
     return false;

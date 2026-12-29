@@ -24,12 +24,17 @@ int main() {
     if (!va[0] || !va[1]) { std::puts("FAIL reserve"); return 1; }
     std::vector<uint8_t> all(g);
     int wrong = 0;
+    // odd rounds map kept handles (map_handle), even ones new memory (map)
+    unsigned long long kept[kParts] = {};
+    for (auto& k : kept)
+        if (!(k = vmm::create(g))) { std::puts("FAIL create"); return 1; }
     for (int r = 0; r < kRounds; ++r) {
         uint8_t* base = va[r % 2];
         unsigned long long h[kParts] = {};
         for (int i = 0; i < kParts; ++i) {
             const int v = (r * kParts + i) % 251 + 1;
-            if (!(h[i] = vmm::map(base + i * g, g)) || cudaMemset(base + i * g, v, g) != cudaSuccess) {
+            h[i] = r % 2 == 0 ? vmm::map(base + i * g, g) : vmm::map_handle(base + i * g, g, kept[i]) ? kept[i] : 0;
+            if (!h[i] || cudaMemset(base + i * g, v, g) != cudaSuccess) {
                 std::puts("FAIL map or fill");
                 return 1;
             }
@@ -41,8 +46,9 @@ int main() {
             wrong += std::any_of(all.begin(), all.end(), [&](uint8_t b) { return b != v; });
         }
         for (int i = kParts; i-- > 0;)
-            if (!vmm::unmap(base + i * g, g, h[i])) { std::puts("FAIL unmap"); return 1; }
+            if (!(r % 2 == 0 ? vmm::unmap(base + i * g, g, h[i]) : vmm::unmap_only(base + i * g, g))) { std::puts("FAIL unmap"); return 1; }
     }
+    for (auto k : kept) vmm::release(k);
     vmm::release_range(va[0], kParts * g);
     vmm::release_range(va[1], kParts * g);
     std::printf("vmm_remap_test: %d of %d fills did not land in the new pages\n", wrong, kRounds * kParts);
