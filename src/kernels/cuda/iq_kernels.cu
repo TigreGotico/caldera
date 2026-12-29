@@ -3935,7 +3935,7 @@ __global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __
         const long long e = i / n_ff;
         const int c = (int) (i - e * n_ff);
         const float u = c < half ? gate[e * half + c] : up[e * half + c - half];
-        const float r = fmaxf(cap * tanhf(u / cap), 0.0f);
+        const float r = fmaxf(isinf(cap) ? u : cap * tanhf(u / cap), 0.0f);
         q8_1_store(r * r, hq, i);
     }
 }

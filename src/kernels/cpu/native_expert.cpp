@@ -396,7 +396,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
                 const float x = ff[t][r];
-                const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
+                const float v = std::isinf(c) ? x : x <= 0.f ? 0.f : c * std::tanh(x / c);
                 const float a = v > 0.f ? v : 0.f;
                 ff[t][r] = a * a;
             }

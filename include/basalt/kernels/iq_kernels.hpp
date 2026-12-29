@@ -67,7 +67,7 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
-    /// > 0: no gate rows, h = relu(cap * tanh(u / cap))^2. Set via native_expert_gateless().
+    /// > 0: no gate rows, h = relu(cap * tanh(u / cap))^2 (inf: relu(u)^2). Set via native_expert_gateless().
     float relu2_cap = 0.0f;
 };
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
