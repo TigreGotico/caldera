@@ -5,7 +5,8 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 
-#include <cuda_runtime.h>
+#include "basalt/gpu/runtime.hpp"
+#include "basalt/kernels/window_gemm.hpp"
 
 #include <cstdio>
 #include <cmath>
@@ -21,7 +22,9 @@ int main() {
     std::mt19937 rng(3);
     struct Shape { int type; int rows, cols; const char* name; };
     const Shape shapes[] = {{40, 17408, 5120, "NVFP4 gate/up 17408x5120"}, {40, 5120, 17408, "NVFP4 down 5120x17408"},
-                            {8, 10240, 5120, "Q8_0 GDN qkv 10240x5120"}, {8, 5120, 6144, "Q8_0 out 5120x6144"}};
+                            {8, 10240, 5120, "Q8_0 GDN qkv 10240x5120"}, {8, 5120, 6144, "Q8_0 out 5120x6144"},
+                            {8, 4096, 4096, "Q8_0 q/o 4096x4096"}, {8, 1024, 4096, "Q8_0 k/v 1024x4096"},
+                            {8, 12288, 4096, "Q8_0 gate/up 12288x4096"}, {8, 4096, 12288, "Q8_0 down 4096x12288"}};
     mmq::Context ctx;
     cudaStream_t st;
     cudaStreamCreate(&st);
@@ -78,6 +81,35 @@ int main() {
         const double t1 = time([&] { basalt::kernels::iq_mmvq(sh.type, d_w, d_xq, d_y, sh.cols, sh.rows, 1, st); });
         const double t8 = time([&] { basalt::kernels::iq_mmvq(sh.type, d_w, d_xq, d_y, sh.cols, sh.rows, 8, st); });
         const double tq = time([&] { run_mmq(8, d_y); });
+        if (sh.type == 8) {   // the same matrix in planes: the int8 chain and the window gemm
+            namespace wg = basalt::kernels::wgemm;
+            void *d_p, *d_a, *d_part = nullptr, *d_t = nullptr;
+            cudaMalloc(&d_p, wb);
+            cudaMalloc(&d_a, wg::act_bytes(sh.cols));
+            wg::q8_planes(d_w, sh.rows, sh.cols, d_p, st);
+            wg::Call c;
+            c.fmt = wg::Format::Q8;
+            c.K = sh.cols;
+            c.m[0].w = (const uint8_t*) d_p;
+            c.m[0].rows = c.m[0].ld_y = sh.rows;
+            c.m[0].y = d_y2;
+            wg::Workspace ws;
+            wg::workspace_need(c, ws.partial_floats, ws.tickets_n);
+            if (ws.partial_floats) cudaMalloc(&d_part, ws.partial_floats * 4);
+            cudaMalloc(&d_t, (ws.tickets_n + 1) * 4);
+            cudaMemsetAsync(d_t, 0, (ws.tickets_n + 1) * 4, st);
+            ws.partial = (float*) d_part;
+            ws.tickets = (int32_t*) d_t;
+            wg::pack(d_x, sh.cols, sh.cols, 8, d_a, st);
+            const double tm = time([&] { run_mmq(1, d_y); });
+            const double p1 = time([&] { basalt::kernels::native_q8_planes_mmvq(d_p, d_xq, d_y, sh.cols, sh.rows, 1, st); });
+            const double p8 = time([&] { basalt::kernels::native_q8_planes_mmvq(d_p, d_xq, d_y, sh.cols, sh.rows, 8, st); });
+            const double g1 = time([&] { wg::gemm(c, d_a, 1, ws, st); });
+            const double g8 = time([&] { wg::gemm(c, d_a, 8, ws, st); });
+            std::printf("%-28s 1 row: mmq %7.1f us, blocks %7.1f, planes %7.1f (%4.0f GB/s), window gemm %7.1f   8 rows: %7.1f, %7.1f, "
+                        "%7.1f, %7.1f\n", sh.name, tm, t1, p1, wb / p1 / 1e3, g1, tq, t8, p8, g8);
+            for (void* q : {d_p, d_a, d_part, d_t}) cudaFree(q);
+        }
         // MMQ rows given 1 vs 8: row 0 bitwise?
         run_mmq(8, d_y);
         run_mmq(1, d_y2);

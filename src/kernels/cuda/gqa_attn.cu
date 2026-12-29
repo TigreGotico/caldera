@@ -1208,10 +1208,9 @@ constexpr int I8BC = 32;                                   // cells per key tile
 #else
 constexpr int I8BC = 64;                                   // cells per key tile
 #endif
-constexpr int I8_TILE = I8BC * HD;                         // bytes of one tile's K (or V) codes
-constexpr int I8_STAGE = 2 * I8_TILE + 2 * I8BC * 4 * 2;   // K, V codes and their fp16 scales
-
-template <int W> constexpr int i8_smem() { return W * 16 * HD + 2 * I8_STAGE; }
+template <int HD> constexpr int i8_tile() { return I8BC * HD; }   // bytes of one tile's K (or V) codes
+template <int HD> constexpr int i8_stage() { return 2 * i8_tile<HD>() + 2 * I8BC * (HD / 64) * 2; }   // K, V codes and their fp16 scales
+template <int W, int HD> constexpr int i8_smem() { return W * 16 * HD + 2 * i8_stage<HD>(); }
 
 // IO: the queries and the output rows in FP32 or BF16 (the prompt chunk's)
 __device__ __forceinline__ float io_ld(const float* p) { return *p; }
@@ -1409,12 +1408,14 @@ __global__ void __launch_bounds__(PNW * 32) prompt_k8v5_kernel(const IO* __restr
 }
 
 
-template <int W, bool Split, class IO = float>
+template <int W, bool Split, class IO = float, int HD = 256>
 __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restrict__ q, int n_head, int n_kv, int pos0,
                                                               int T, IO* __restrict__ out, KvInt8 q8,
                                                               float* __restrict__ part_rows, float2* __restrict__ part_stats,
                                                               KvFar far_kv) {
     constexpr int Threads = W * 32, Br = W * 16;
+    constexpr int I8_TILE = i8_tile<HD>(), I8_STAGE = i8_stage<HD>();
+    constexpr float kScaleLog2 = (HD == 256 ? 0.0625f : 0.08838834764831845f) * 1.4426950408889634f;   // log2(e) / sqrt(HD)
     constexpr int G4 = HD / 64;           // scale groups per row
     constexpr int NT = I8BC / 8;          // score n8 tiles per key tile
     constexpr int KS = I8BC / 16;         // P V k-steps per key tile
@@ -1452,9 +1453,9 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
         const int row = warp * 16 + r;
         const bool valid = row < rows;
         const IO* src = q + ((int64_t) (q0 + row) * n_head + head) * HD;
-        float x[8];
+        float x[HD / 32];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) x[k] = valid ? io_ld(src + lane + 32 * k) : 0.0f;
+        for (int k = 0; k < HD / 32; ++k) x[k] = valid ? io_ld(src + lane + 32 * k) : 0.0f;
 #pragma unroll
         for (int grp = 0; grp < G4; ++grp) {
             const float amax = warp_max(fmaxf(fabsf(x[2 * grp]), fabsf(x[2 * grp + 1])));
@@ -1489,7 +1490,7 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
 #endif
         for (int i = 0; i < I8_TILE / 16 / Threads; ++i) {
             const int chunk = tid + i * Threads;
-            const int key = chunk >> 4, c = chunk & 15;
+            const int key = chunk / DB, c = chunk % DB;
             const bool ok = key < valid;
             int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
             const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
@@ -1502,8 +1503,10 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             const bool ok = key < valid;
             int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
             const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
-            if (tid < I8BC) cp8(ks_s + key * G4, kv_head((const uint16_t*) c8.ks, c8.cs, cell, n_kv, kvh, G4), ok);
-            else cp8(vs_s + key * G4, kv_head((const uint16_t*) c8.vs, c8.cs, cell, n_kv, kvh, G4), ok);
+            uint16_t* const dst = (tid < I8BC ? ks_s : vs_s) + key * G4;
+            const uint16_t* const src = kv_head((const uint16_t*) (tid < I8BC ? c8.ks : c8.vs), c8.cs, cell, n_kv, kvh, G4);
+            if constexpr (G4 == 4) cp8(dst, src, ok);
+            else *reinterpret_cast<uint32_t*>(dst) = ok ? *reinterpret_cast<const uint32_t*>(src) : 0u;
         }
 #if !defined(__HIPCC__)
         asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -2016,13 +2019,13 @@ int opt_in_device() {
     return dev;
 }
 
-template <int W, bool Split, class IO = float>
+template <int W, bool Split, int HD = 256, class IO = float>
 void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* out, KvInt8 q8, int splits,
                       float* scratch, cudaStream_t st, KvFar far_kv) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
     const int dev = opt_in_device();
     if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(prompt_i8_kernel<W, Split, IO>, cudaFuncAttributeMaxDynamicSharedMemorySize, i8_smem<W>()) !=
+        if (cudaFuncSetAttribute(prompt_i8_kernel<W, Split, IO, HD>, cudaFuncAttributeMaxDynamicSharedMemorySize, i8_smem<W, HD>()) !=
             cudaSuccess) {
             basalt::log::error("basalt", "gqa_prompt_attn: shared-memory opt-in failed");
             std::exit(1);
@@ -2032,8 +2035,9 @@ void launch_prompt_i8(const IO* q, int n_head, int n_kv, int pos0, int T, IO* ou
     float* rows = scratch;
     float2* stats = reinterpret_cast<float2*>(scratch + (size_t) splits * T * n_head * HD);
     const dim3 grid((unsigned) ((T + W * 16 - 1) / (W * 16)), (unsigned) n_head, (unsigned) splits);
-    prompt_i8_kernel<W, Split, IO><<<grid, W * 32, i8_smem<W>(), st>>>(q, n_head, n_kv, pos0, T, out, q8, rows, stats, far_kv);
-    if (Split) {
+    prompt_i8_kernel<W, Split, IO, HD><<<grid, W * 32, i8_smem<W, HD>(), st>>>(q, n_head, n_kv, pos0, T, out, q8, rows, stats, far_kv);
+    if constexpr (Split) {
+        static_assert(HD == 256, "the merge kernel's head width");
         check("gqa_prompt_attn");
         prompt_i8_merge_kernel<IO><<<dim3((unsigned) T, (unsigned) n_head), HD, 0, st>>>(rows, stats, n_head, T, splits, out);
     }
@@ -2440,6 +2444,18 @@ void gqa_prompt_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                                                                          n_head, n_kv, pos0, T, out, far_kv, q8.cs);
     }
     check("gqa_prompt_attn");
+}
+
+bool gqa_prompt_attn_128(const float* q, int n_head, int n_kv, int64_t pos0, int64_t T, float* out, void* stream,
+                         const KvInt8& q8) {
+#if defined(BASALT_BACKEND_HIP)
+    if (!q8.k || q8.fp4 || q8.k8v5 || T <= 0 || n_kv < 1 || n_head % n_kv || pos0 + T > INT32_MAX) return false;
+    launch_prompt_i8<4, false, 128>(q, n_head, n_kv, (int) pos0, (int) T, out, q8, 1, nullptr, (cudaStream_t) stream, KvFar{});
+    check("gqa_prompt_attn_128");
+    return true;
+#else
+    return false;
+#endif
 }
 
 void kv8_rotate_rows(float* x, int64_t rows, void* stream) {

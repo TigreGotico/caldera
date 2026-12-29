@@ -48,6 +48,9 @@ bool std_attn(const Geometry& g) { return !g.gated_attn || g.head_dim == 128 || 
 // F8 and NVFP4 planes (their products apply it)
 const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
 int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarrow : m.rows; }
+// A model without a drafter decodes one row a session: its Q8_0 products run on the native MMVQ, whose one-row kernel reads
+// the matrix faster than MMQ's narrowest tile, in groups of kNarrow rows. A row's bits do not depend on the rows beside it.
+bool on_mmvq(const Model& m, int type) { return type == 8 && m.o.drafter == Drafter::None; }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
@@ -59,6 +62,12 @@ const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaSt
     if (on_wg(type)) {
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
+    }
+    if (on_mmvq(m, type)) {
+        for (int t = 0; t < T; t += kNarrow)
+            kernels::native_quantize_q8_1(x + (int64_t) t * cols, (uint8_t*) m.ws.x8 + kernels::native_q8_1_bytes((int) cols, 1) * t,
+                                          (int) cols, std::min(kNarrow, T - t), s);
+        return m.ws.x8;
     }
     prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
     return m.ws.x8;
@@ -90,6 +99,12 @@ void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
+    if (on_mmvq(m, l.type)) {
+        for (int t = 0; t < T; t += kNarrow)
+            kernels::native_q8_0_mmvq(l.w, (const uint8_t*) xq + kernels::native_q8_1_bytes((int) l.cols, 1) * t,
+                                      y + (int64_t) t * l.rows, (int) l.cols, (int) l.rows, std::min(kNarrow, T - t), s);
+        return;
+    }
     prefill::mmq::Product p;
     p.w = l.w;
     p.type = l.type;
@@ -670,8 +685,11 @@ void chunk_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc, int T, int
         seg.cap = m.o.max_context;
         seg.causal = true;
         seg.q8 = prompt_cells(m, q8, pos + T, s);
-        kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, g.head_dim, &seg, 1, b.attn_split, m.o.max_context, b.ao, s,
-                                      false, nullptr);
+        const bool prompt_kernel = g.head_dim == 128 && g.sliding_window <= 0 && T > kNarrow &&
+                                   kernels::gqa_prompt_attn_128(b.qo, g.n_head, g.n_kv, pos, T, b.ao, s, seg.q8);
+        if (!prompt_kernel)
+            kernels::gqa_window_attn_segs(b.qo, g.n_head, g.n_kv, g.head_dim, &seg, 1, b.attn_split, m.o.max_context, b.ao, s,
+                                          false, nullptr);
         if (q8.k8v5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
         chunk_residual(m, L.o, b.ao, AQ, T, s);
         if (L.o_bias) kernels::add_row_bias_bf16(residual(b), L.o_bias, T, H, s);
