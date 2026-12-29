@@ -16,7 +16,9 @@ routed experts) straight from the official BF16 checkpoint, for tools/convert/co
                         tensor scale as `<name>.scale`; the token embedding BF16 as stored; the
                         output head (the tied embedding) F8_E4M3 rows with an FP32 scale per row (`output.scale`); the
                         router F32 with its input scale and 1 / sqrt(hidden) folded into the columns; norms and layer
-                        scalars F32 (exact). The assistant drafter's tensors (`--drafter DIR`) as `assistant.*`.
+                        scalars F32 (exact). The assistant drafter's tensors (`--drafter DIR`) as `assistant.*`. A model with
+                        per-layer inputs (E4B): their token table Q8_0 (ggml's reference rounding), the projections
+                        F8_E4M3; a layer that shares an earlier layer's keys and values has none of its own
   vision/mmproj       the vision tower as llama.cpp's clip GGUF (projector gemma4v): the patch embedding as the F32
                         convolution [out][channel][row][column], the column and row position tables F32, the products
                         BF16 as stored, the norms and the standardisation F32, the embedding projection as
@@ -50,7 +52,7 @@ from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "gemma4"
-TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
+TYPE_ID = {"F32": 0, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
 NVFP4 = 40
 MXFP8 = 46
 BYTE = 6                      # llama.cpp's token type of a byte-fallback token
@@ -78,7 +80,7 @@ class Tensor:
 
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
-        return {"F32": 4 * n, "BF16": 2 * n, "F8_E4M3": n, "NVFP4_PLANES": n // 64 * 36}[self.form]
+        return {"F32": 4 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "F8_E4M3": n, "NVFP4_PLANES": n // 64 * 36}[self.form]
 
 
 # ------------------------------------------------------------------ the dense tensors
@@ -92,8 +94,7 @@ class Plan:
         if mt not in MODEL_TYPES or tc.get("model_type") != MODEL_TYPES[mt]:
             raise S.ConvertError(f"config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in MODEL_TYPES.items()))
-        for k, want in (("attention_bias", False), ("hidden_size_per_layer_input", 0), ("num_kv_shared_layers", 0),
-                        ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh"),
+        for k, want in (("attention_bias", False), ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh"),
                         ("tie_word_embeddings", True)):
             if tc.get(k, want) != want:
                 raise S.ConvertError(f"config.json: {k} = {tc.get(k)!r}; the engine runs {want!r}")
@@ -109,6 +110,12 @@ class Plan:
         self.kinds = list(tc["layer_types"])
         self.moe = bool(tc.get("enable_moe_block"))
         self.kev = bool(tc.get("attention_k_eq_v"))
+        self.n_pli = int(tc.get("hidden_size_per_layer_input") or 0)
+        self.n_own = self.n_layers - int(tc.get("num_kv_shared_layers") or 0)   # the layers with keys and values of their own
+        if not set(self.kinds[self.n_own:]) <= set(self.kinds[:max(self.n_own, 0)]):
+            raise S.ConvertError("config.json: a layer shares the keys of a kind of layer that has none")
+        if self.n_pli and self.moe:
+            raise S.ConvertError("config.json: per-layer inputs beside routed experts")
         self.tensors: dict[str, Tensor] = {}
         P = TEXT
         self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form="BF16")
@@ -117,6 +124,16 @@ class Plan:
         self.tensors["output.scale"] = Tensor("output.scale", "F32", P + "embed_tokens.weight", "row_scales",
                                               [self.n_vocab])
         self._f32("output_norm.weight", P + "norm.weight", [self.h])
+        if self.n_pli:
+            width = self.n_layers * self.n_pli
+            if int(tc["vocab_size_per_layer_input"]) != self.n_vocab:
+                raise S.ConvertError("config.json: per-layer inputs of another vocabulary")
+            src, ne = P + "embed_tokens_per_layer.weight", [width, self.n_vocab]
+            if self._src(ck, src, ne, ("BF16",)) != [self.n_vocab, width]:
+                raise S.ConvertError(f"{src} has shape {ck.t[src][3]}, expected {[self.n_vocab, width]}")
+            self.tensors["per_layer_token_embd.weight"] = Tensor("per_layer_token_embd.weight", "Q8_0", src, "q8", ne)
+            self._f8("per_layer_model_proj.weight", P + "per_layer_model_projection.weight", [self.h, width])
+            self._f32("per_layer_proj_norm.weight", P + "per_layer_projection_norm.weight", [self.n_pli])
         for l in range(self.n_layers):
             full = self.kinds[l] == "full_attention"
             hd = int(tc["global_head_dim"] if full else tc["head_dim"])
@@ -126,14 +143,16 @@ class Plan:
             b = f"blk.{l}."
             self._f32(b + "attn_norm.weight", L + "input_layernorm.weight", [self.h])
             self._f8(b + "attn_q.weight", L + "self_attn.q_proj.weight", [self.h, nq * hd])
-            self._f8(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
-            if not (full and self.kev):
+            own = l < self.n_own
+            if own:
+                self._f8(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
+                self._f32(b + "attn_k_norm.weight", L + "self_attn.k_norm.weight", [hd])
+            if own and not (full and self.kev):
                 self._f8(b + "attn_v.weight", L + "self_attn.v_proj.weight", [self.h, nkv * hd])
-            elif L + "self_attn.v_proj.weight" in ck.t:
+            elif own and L + "self_attn.v_proj.weight" in ck.t:
                 raise S.ConvertError(f"layer {l}: attention_k_eq_v with a v_proj")
             self._f8(b + "attn_output.weight", L + "self_attn.o_proj.weight", [nq * hd, self.h])
             self._f32(b + "attn_q_norm.weight", L + "self_attn.q_norm.weight", [hd])
-            self._f32(b + "attn_k_norm.weight", L + "self_attn.k_norm.weight", [hd])
             self._f32(b + "post_attention_norm.weight", L + "post_attention_layernorm.weight", [self.h])
             self._f32(b + "ffn_norm.weight", L + "pre_feedforward_layernorm.weight", [self.h])
             if mlp_nvfp4:
@@ -146,6 +165,10 @@ class Plan:
                 self._f8(b + "ffn_down.weight", L + "mlp.down_proj.weight", [self.ff_pad, self.h], pad_cols=self.ff)
             self._f32(b + "post_ffw_norm.weight", L + "post_feedforward_layernorm.weight", [self.h])
             self._f32(b + "layer_scalar", L + "layer_scalar", [1])
+            if self.n_pli:
+                self._f8(b + "inp_gate.weight", L + "per_layer_input_gate.weight", [self.h, self.n_pli])
+                self._f8(b + "proj.weight", L + "per_layer_projection.weight", [self.n_pli, self.h])
+                self._f32(b + "post_norm.weight", L + "post_per_layer_input_norm.weight", [self.h])
             if self.moe:
                 self._f32(b + "post_ffw_norm_1.weight", L + "post_feedforward_layernorm_1.weight", [self.h])
                 self._f32(b + "post_ffw_norm_2.weight", L + "post_feedforward_layernorm_2.weight", [self.h])
@@ -155,7 +178,10 @@ class Plan:
                                                                  {"scale": L + "router.scale"})
         if drafter is not None:
             self._drafter(drafter)
-        missing = [k for k in ck.t if k.startswith(P) and ".experts." not in k and ".router.per_expert_scale" not in k
+        # the reference builds no key or value projection for a sharing layer: the checkpoint's are unused
+        unused = {f"{P}layers.{l}.self_attn.{k}.weight" for l in range(self.n_own, self.n_layers)
+                  for k in ("k_proj", "v_proj", "k_norm")}
+        missing = [k for k in ck.t if k.startswith(P) and k not in unused and ".experts." not in k and ".router.per_expert_scale" not in k
                    and ".router.scale" not in k and not any(t.src == k for t in self.tensors.values())]
         if missing:
             raise S.ConvertError("checkpoint tensors with no pack counterpart: " + ", ".join(missing[:8]))
@@ -241,6 +267,12 @@ class Plan:
         self.tensors[sname] = Tensor(sname, "F32", src, "fp4_scale", [1])
 
     # ---- values
+    def streams(self, name) -> bool:
+        """A BF16 table stored as it is: its rows go out in chunks."""
+        t = self.tensors[name]
+        ck = t.extra.get("ck", self.ck)
+        return t.form == "BF16" and t.how == "id" and ck.t[t.src][2] == "BF16"
+
     def float_bytes(self, name) -> bytes:
         t = self.tensors[name]
         ck = t.extra.get("ck", self.ck)
@@ -266,7 +298,7 @@ class Plan:
         return (u >> 16).astype("<u2").tobytes()
 
     def chunks(self, name, pool, depth: int = 32):
-        """An F8 matrix's codes, padded, in row chunks; an NVFP4 matrix's code plane in row chunks, then its scale plane."""
+        """A token table's rows in chunks; an F8 matrix's codes, padded, in row chunks; an NVFP4 matrix's code plane in row chunks, then its scale plane."""
         t = self.tensors[name]
         ck = t.extra.get("ck", self.ck)
         p, off, _, (src_rows, src_cols), _ = ck.t[t.src]
@@ -282,7 +314,11 @@ class Plan:
                 yield b[0]
             yield Q.nvfp4_scale_tiles(np.concatenate(scales)).tobytes()
             return
-        if t.how == "rows":
+        if t.how in ("id", "q8"):
+            jobs = (("table", str(p), off, src_cols, t.form, r, min(ROWS_PER_JOB, rows - r))
+                    for r in range(0, rows, ROWS_PER_JOB))
+            depth = 8
+        elif t.how == "rows":
             sc = Q.f8q_row_scales(_row_amax(ck, t.src))
             jobs = (("f8rows", str(p), off, src_cols, K, r, min(ROWS_PER_JOB, rows - r), src_rows,
                      sc[r:r + ROWS_PER_JOB]) for r in range(0, rows, ROWS_PER_JOB))
@@ -420,6 +456,13 @@ def _expert_blobs(gu_path, gu_off, dn_path, dn_off, h, ff, e0, n, pes) -> bytes:
 def _job(args):
     if args[0] == "experts":
         return (_expert_blobs_mxfp8 if args[1] == MXFP8 else _expert_blobs)(*args[2:])
+    if args[0] == "table":
+        _, path, off, cols, form, row0, rows = args
+        u = np.fromfile(path, "<u2", count=rows * cols, offset=off + row0 * cols * 2)
+        v = S._bf16_to_f32(u)
+        if not np.isfinite(v).all():
+            return "a non-finite value"
+        return S.q8_0(v) if form == "Q8_0" else u.tobytes()
     op, path, off, src_cols, K, row0, rows, src_rows, sc = args
     # rows [row0, row0 + rows) of the padded [.][K] matrix; source rows past src_rows and columns past src_cols are 0
     x = np.zeros((rows, K), np.float64)
@@ -573,6 +616,10 @@ def model_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | None) -
         "general.file_type": 40,
         "general.quantization_version": 2,
     })
+    if tc.get("hidden_size_per_layer_input"):
+        kv[A + "embedding_length_per_layer_input"] = int(tc["hidden_size_per_layer_input"])
+    if tc.get("num_kv_shared_layers"):
+        kv[A + "attention.shared_kv_layers"] = int(tc["num_kv_shared_layers"])
     if tc.get("enable_moe_block"):
         kv.update({A + "expert_count": int(tc["num_experts"]), A + "expert_used_count": int(tc["top_k_experts"]),
                    A + "expert_feed_forward_length": int(tc["moe_intermediate_size"])})
@@ -724,7 +771,7 @@ def build(a, Job, fingerprint, die) -> None:
         experts = Experts(ck, frozenset(parse_layers(a.experts_mxfp8))) if plan.moe else None
         name = a.name or "Gemma 4"
         kv = model_kv(ck, dr, name)
-        vision = has_vision(ck)
+        vision = has_vision(ck) and not plan.n_pli   # (the engine reads pictures only without per-layer inputs)
         for k in ("vision_config", "audio_config"):   # the towers the pack does not carry
             if ck.config.get(k) and not (k == "vision_config" and vision):
                 print(f"not converted: the checkpoint's {ck.config[k].get('model_type')} (the pack reads text only)",
@@ -746,7 +793,7 @@ def build(a, Job, fingerprint, die) -> None:
             t = time.time()
             parts, names = [], []
             for n, info in plan.tensors.items():
-                if info.form in ("F8_E4M3", "NVFP4_PLANES"):
+                if info.form in ("F8_E4M3", "NVFP4_PLANES", "Q8_0") or plan.streams(n):
                     parts.append(Stream(info.expected_bytes(), plan.chunks(n, pool)))
                 else:
                     parts.append(plan.float_bytes(n))
@@ -784,6 +831,8 @@ def build(a, Job, fingerprint, die) -> None:
                     **({"experts_mxfp8": mxfp8_note(experts.mxfp8)} if experts and experts.mxfp8 else {}),
                     "projections": "F8_E4M3 to nearest (ties to even) with one FP32 scale per matrix, amax / 448; the "
                                    "MLP's inner width padded with zeros to a multiple of 128",
+                    **({"per_layer_inputs": "the token table Q8_0 (ggml reference rounding), the projections as the others"}
+                       if plan.n_pli else {}),
                     **({"mlp": "NVFP4_PLANES rounded once from BF16: per matrix amax / (6 x 448), per 16 values the UE4M3 "
                                "scale of least squared error among half to four times amax / 6, E2M1 to nearest"}
                        if plan.mlp_nvfp4 else {}),
