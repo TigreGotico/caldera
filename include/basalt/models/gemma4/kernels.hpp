@@ -142,6 +142,11 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 
 /// out[r] = table[tokens[r]] * scale: BF16 rows of `width` (the table may be mapped host memory).
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream);
+/// The layers' own inputs of each token: x ([rows][n_layers * width]) holds the embedding's projection and becomes
+/// (rms(x[r][l] * scale) * w + table[tokens[r]][l] * table_scale) / sqrt(2) per layer l's `width` values (a multiple of
+/// 32), `table` Q8_0 rows of n_layers * width values (it may be mapped host memory).
+void layer_inputs(const uint8_t* table, const int32_t* tokens, int rows, int n_layers, int width, float scale, const float* w,
+                  float eps, float table_scale, float* x, void* stream);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// out[r][i] = gelu_tanh(g[r][i]) * u[r][i] for i < n, 0 for n <= i < ld (the padding the next product reads).

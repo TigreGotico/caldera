@@ -1,8 +1,9 @@
 // src/models/gemma4/kernels/kernels_parity.cpp - the Gemma 4 kernels against CPU references in double: the attention's
 // preparation and decode attention (a window layer's ring past its wrap, a full layer whose keys are its values), the glue;
 // a batch window of two conversations bitwise equal to each alone; the prompt attention against the decode attention and
-// split anywhere bitwise equal; a picture's rows read as one span (both ways at the window layers); the fused glue; an
-// MXFP8 expert layer, decode and prompt; and microbench lines of the decode and prompt attention and the glue.
+// split anywhere bitwise equal; a picture's rows read as one span (both ways at the window layers); the fused glue; the
+// layers' own inputs of each token; an MXFP8 expert layer, decode and prompt; and microbench lines of the decode and
+// prompt attention and the glue.
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/models/gemma4/kernels.hpp"
@@ -971,6 +972,62 @@ void experts_mxfp8_checks(std::mt19937& rng) {
     cudaFree(dw);
 }
 
+// The layers' own inputs of each token against the formula in double, with E4B's geometry over a small vocabulary: the table
+// in mapped host memory, as the engine keeps it; a row alone equal to its window's; and the time of a prompt chunk.
+void layer_inputs_checks(std::mt19937& rng) {
+    const int L = 42, N = 256, W = L * N, V = 64, R = 2048;
+    const float eps = 1e-6f, scale = 1.f / std::sqrt(2560.f), ts = 16.f;
+    std::uniform_int_distribution<int> code(-127, 127), tok(0, V - 1);
+    uint8_t *table = nullptr, *dtable = nullptr;
+    cudaHostAlloc((void**) &table, (size_t) V * W / 32 * 34, cudaHostAllocMapped);
+    cudaHostGetDevicePointer((void**) &dtable, table, 0);
+    std::vector<double> tv((size_t) V * W);
+    for (size_t b = 0; b < tv.size() / 32; ++b) {
+        const __half d = __float2half_rn(0.0005f * (float) (1 + b % 97));
+        std::memcpy(table + b * 34, &d, 2);
+        for (int i = 0; i < 32; ++i) {
+            const int c = code(rng);
+            table[b * 34 + 2 + i] = (uint8_t) (int8_t) c;
+            tv[b * 32 + i] = (double) __half2float(d) * c;
+        }
+    }
+    const std::vector<float> x = randv((size_t) R * W, rng, 3.f), w = randv(N, rng);
+    std::vector<int32_t> ids(R);
+    for (int32_t& t : ids) t = tok(rng);
+    float *dx = dev(x), *dw = dev(w);
+    int32_t* dt = dev(ids);
+    layer_inputs(dtable, dt, R, L, N, scale, dw, eps, ts, dx, nullptr);
+    cudaDeviceSynchronize();
+    const std::vector<float> got = host(dx, (size_t) R * W);
+    double err = 0;
+    for (int r = 0; r < R; r += 61)
+        for (int l = 0; l < L; ++l) {
+            const float* p = x.data() + (size_t) r * W + l * N;
+            double ss = 0;
+            for (int i = 0; i < N; ++i) ss += (double) p[i] * scale * p[i] * scale;
+            const double inv = 1.0 / std::sqrt(ss / N + eps);
+            for (int i = 0; i < N; ++i) {
+                const double want = (p[i] * (double) scale * inv * w[i] + tv[(size_t) ids[r] * W + l * N + i] * ts) / std::sqrt(2.0);
+                err = std::max(err, std::fabs(got[(size_t) r * W + l * N + i] - want));
+            }
+        }
+    expect(err < 1e-5, "layer_inputs", err);
+    const int at = 777;
+    cudaMemcpy(dx, x.data() + (size_t) at * W, (size_t) W * 4, cudaMemcpyHostToDevice);
+    layer_inputs(dtable, dt + at, 1, L, N, scale, dw, eps, ts, dx, nullptr);
+    cudaDeviceSynchronize();
+    expect(std::memcmp(host(dx, W).data(), got.data() + (size_t) at * W, (size_t) W * 4) == 0, "layer_inputs, a row alone = in its chunk (bitwise)", 0);
+    for (int rows : {1, 16, R}) {
+        const int reps = rows == R ? 20 : 200;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < reps; ++i) layer_inputs(dtable, dt, rows, L, N, scale, dw, eps, ts, dx, nullptr);
+        cudaDeviceSynchronize();
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+        std::printf("bench layer_inputs, %d rows: %.1f us\n", rows, us);
+    }
+    cudaFree(dx), cudaFree(dw), cudaFree(dt), cudaFreeHost(table);
+}
+
 }  // namespace
 
 int main() {
@@ -1006,7 +1063,18 @@ int main() {
     prompt_case("prompt attention, full layer (32x512, 4 kv), 200 rows", {32, 4, 512, 64, 0, true}, 900, 200, KvType::F16, rng);
     prompt_case("prompt attention, window layer (32x256, 16 kv, window 64), 150 rows", {32, 16, 256, 128, 64, false}, 333, 150,
                 KvType::F16, rng);
+    // E4B: 8 query heads on 2 key heads, a full layer with keys and values of its own
+    run_case({"window layer (8x256, 2 kv, window 512), ring wrapped, 5 rows", {8, 2, 256, 128, 512, false}, 1203, 5}, rng, true);
+    run_case({"full layer (8x512, 2 kv, keys and values), chunked keys, 3 rows", {8, 2, 512, 64, 0, false}, 5000, 3}, rng, true);
+    batch_check(rng, {8, 2, 512, 64, 0, false}, "batch of two conversations = each alone (full layer, keys and values)");
+    prompt_case("prompt attention, window layer (8x256, 2 kv, window 512), 700 rows", {8, 2, 256, 128, 512, false}, 1333, 700,
+                KvType::F16, rng);
+    prompt_case("prompt attention, full layer (8x512, 2 kv, keys and values), 300 rows", {8, 2, 512, 64, 0, false}, 1500, 300,
+                KvType::F16, rng);
+    prompt_case("prompt attention, full layer (keys and values), fp8 cache, 129 rows", {8, 2, 512, 64, 0, false}, 700, 129,
+                KvType::F8, rng);
     glue_checks(rng);
+    layer_inputs_checks(rng);
     fused_checks(rng);
     experts_mxfp8_checks(rng);
     bench(rng);
