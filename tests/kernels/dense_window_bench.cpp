@@ -108,6 +108,10 @@ int main() {
             const double g8 = time([&] { wg::gemm(c, d_a, 8, ws, st); });
             std::printf("%-28s 1 row: mmq %7.1f us, blocks %7.1f, planes %7.1f (%4.0f GB/s), window gemm %7.1f   8 rows: %7.1f, %7.1f, "
                         "%7.1f, %7.1f\n", sh.name, tm, t1, p1, wb / p1 / 1e3, g1, tq, t8, p8, g8);
+            std::printf("%-28s blocks at 2 to 7 rows:", "");
+            for (int T = 2; T < 8; ++T)
+                std::printf(" %7.1f", time([&] { basalt::kernels::iq_mmvq(sh.type, d_w, d_xq, d_y, sh.cols, sh.rows, T, st); }));
+            std::puts("");
             for (void* q : {d_p, d_a, d_part, d_t}) cudaFree(q);
         }
         // MMQ rows given 1 vs 8: row 0 bitwise?

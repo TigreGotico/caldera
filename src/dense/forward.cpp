@@ -48,9 +48,10 @@ bool std_attn(const Geometry& g) { return !g.gated_attn || g.head_dim == 128 || 
 // F8 and NVFP4 planes (their products apply it)
 const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
 int mmq_tile(const Model& m, int T) { return T <= kNarrow ? kNarrow : m.rows; }
-// A model without a drafter decodes one row a session: its Q8_0 products run on the native MMVQ, whose one-row kernel reads
-// the matrix faster than MMQ's narrowest tile, in groups of kNarrow rows. A row's bits do not depend on the rows beside it.
-bool on_mmvq(const Model& m, int type) { return type == 8 && m.o.drafter == Drafter::None; }
+// The Q8_0 products of narrow windows (no drafter, or the MTP head's few drafts) run on the native MMVQ, which reads a matrix
+// for one to six rows faster than MMQ's narrowest tile, in groups of kNarrow rows. A row's bits do not depend on the rows
+// beside it.
+bool on_mmvq(const Model& m, int type) { return type == 8 && m.o.drafter != Drafter::Block; }
 // the vocabulary rows the block drafter's head scores: the first kDraftVocab when the head is in planes or F8, else all
 int64_t draft_vocab(const Model& m) {
     const Linear& hd = m.w.head;
