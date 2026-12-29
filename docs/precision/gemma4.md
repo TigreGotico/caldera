@@ -30,6 +30,8 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 | MLP projections with `--mlp-nvfp4` (the 31B) | NVFP4 planes (E2M1, an E4M3 scale per 16 values, an FP32 scale per matrix) | rounded once, as the experts |
 | Output head (tied embedding) | FP8 E4M3 rows, an FP32 scale per row | rounded once |
 | Token embedding | BF16, in page-locked RAM | as stored |
+| The E4B's per-layer token table | Q8_0, in page-locked RAM | rounded once |
+| The E4B's per-layer projections | FP8 E4M3, an FP32 scale per matrix | rounded once |
 | Router | F32, its input scale folded in | as stored |
 | Norms, layer scalars | F32 | as stored |
 | Assistant drafter's projections and head | FP8 E4M3 as above | drafting only: cannot change output |
@@ -69,6 +71,10 @@ at the default `--quality-max-context`.
 
 For scale, Unsloth's UD-Q4_K_M GGUF of the 26B A4B (llama.cpp) scores 0.0146 ± 0.0008 and 97.40 ± 0.08% over all 417
 conversations (220,423 rows): it includes the 7 long ones, so it is not the same row set.
+
+The E4B (FP8) against Hugging Face transformers' BF16 model on the CPU, on eight short conversations (1,616 assistant rows, one
+with a prompt of 3,666 tokens; the pack's own greedy answers, not the suite's corpus, so not comparable with the table): KLD
+0.0056 ± 0.0024 and top-1 96.8 ± 1.4%; 0.0063 ± 0.0025 and 97.0 ± 1.2% with `--kv fp8`.
 
 The smoke slice (21 conversations, 11,864 rows) of the 26B A4B: 0.0236 ± 0.0045 and 96.92% on an RTX 5090 that holds every
 expert; 0.0235 ± 0.0044 and 96.90% on an RTX 5060 Ti alone with 24 of each layer's 128 experts in RAM on the CPU.

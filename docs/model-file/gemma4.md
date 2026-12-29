@@ -1,8 +1,9 @@
 # Gemma 4 pack
 
 From Google's BF16 checkpoint alone ([google/gemma-4-26b-a4b-it](https://huggingface.co/google/gemma-4-26b-a4b-it),
-[google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it) or
-[google/gemma-4-12B-it](https://huggingface.co/google/gemma-4-12B-it)), with its assistant drafter (the same name with
+[google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it),
+[google/gemma-4-12B-it](https://huggingface.co/google/gemma-4-12B-it) or
+[google/gemma-4-E4B-it](https://huggingface.co/google/gemma-4-E4B-it)), with its assistant drafter (the same name with
 `-assistant`) when `--drafter` names it. [checkpoint_gemma4.py](../../tools/convert/checkpoint_gemma4.py) is what
 `convert.py --checkpoint` runs on a checkpoint of model type `gemma4` or `gemma4_unified` (the 12B). The 31B needs
 `--mlp-nvfp4` to fit a 32 GB card.
@@ -29,10 +30,15 @@ python3 tools/convert/convert.py --checkpoint gemma4-31b --drafter gemma4-31b-as
   folded in; norms and `layer_scalar` F32. The drafter's tensors as `assistant.*`, rounded the same way. With `--mlp-nvfp4`
   the MLP's `ffn_gate`, `ffn_up` and `ffn_down` are `NVFP4_PLANES` (type 45, unpadded: the widths must be multiples of 256),
   rounded as the experts are, the tensor scale as `<name>.scale`.
+- A model with per-layer inputs (the E4B): `per_layer_token_embd.weight`, each token's own values of every layer
+  ([vocabulary][layers x 256]), Q8_0; `per_layer_model_proj.weight` (the token embedding to the same width), `blk.N.inp_gate`
+  and `blk.N.proj` `F8_E4M3` as the other projections; `per_layer_proj_norm.weight` and `blk.N.post_norm.weight` F32. Its last
+  layers read an earlier layer's keys and values (`gemma4.attention.shared_kv_layers`) and have no `attn_k`, `attn_v` or
+  `attn_k_norm`; the checkpoint's own for them are unused by the reference too.
 - `vision/mmproj`: the vision tower as llama.cpp's clip GGUF (projector `gemma4v`): the patch embedding as the F32 convolution,
   the column and row position tables, the norms and the standardisation F32, the products and the embedding projection
-  (`mm.input_projection.weight`) BF16 as stored. The 12B's patch embedder and audio projection are not converted (the
-  converter says so): its pack has no `vision/mmproj`.
+  (`mm.input_projection.weight`) BF16 as stored. The 12B's patch embedder and audio projection and the E4B's vision and
+  audio towers are not converted (the converter says so): their packs have no `vision/mmproj`.
 - `tokenizer/*`: the checkpoint's SentencePiece-style BPE as the engine's tables: a token's bytes are its text with U+2581 as a
   space, spelled in GPT-2's byte alphabet; the byte-fallback tokens keep their `<0xNN>` text and type 6. The engine starts a
   piece from its characters (the fallback bytes for a character the vocabulary lacks) and merges by rank, as the checkpoint's

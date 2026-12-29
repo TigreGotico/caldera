@@ -61,7 +61,8 @@ struct Shared {
     int R = kRows;
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
     float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
-    float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
+    float *g = nullptr, *u = nullptr;                                                   // [R][gate_width]
+    float* pli = nullptr;                                                               // the layers' own inputs [R][n_layers * n_pli]
     void* act = nullptr;                                                                // wgemm activations
     wg::Workspace ws;   // the NVFP4 MLP products' split-K sums (FP8 products take none: the drafters' chains never touch it)
     float *rlog = nullptr, *rw = nullptr;
@@ -106,7 +107,8 @@ struct Shared {
         auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
         x = f(R * E), tmp = f(R * E), mlp = f(R * E), xr = f(R * E), xn = f(R * E);
         q = f(R * qmax), k = f(R * kmax), v = f(R * kmax), qp = f(R * qmax);
-        g_alloc(f, R, F);
+        g_alloc(f, R, gate_width(g, F));
+        if (g.n_pli > 0) pli = f((int64_t) R * g.n_layers * g.n_pli);
         act = a(wg::act_bytes(std::max({E, qmax, F})));
         attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)));   // (attn_rows' groups)
         // a batch window's logits (the side scratch reads prompts: no head)
@@ -203,6 +205,7 @@ public:
             if (!fixed) return false;
             std::vector<uint64_t> full, ring;
             for (int l = 0; l < g_.n_layers; ++l) {
+                if (!g_.owns_kv(l)) continue;
                 const LayerShape s = g_.shape(l);
                 const uint64_t cell = (uint64_t) s.n_kv * s.hd * eb;
                 std::vector<uint64_t>& to = s.window > 0 ? ring : full;
@@ -227,6 +230,10 @@ public:
         for (int l = 0; l < g_.n_layers; ++l) {
             const LayerShape s = g_.shape(l);
             SegKv& c = caches_[(size_t) l];
+            if (!g_.owns_kv(l)) {   // (its source comes before it)
+                c = caches_[(size_t) g_.kv_source(l)];
+                continue;
+            }
             c.cap = s.window > 0 ? (int64_t) s.window + kChunk : m_.context();
             const size_t cell = (size_t) s.n_kv * s.hd * eb, bytes = (size_t) c.cap * cell;
             if (!pooled) {
@@ -523,12 +530,14 @@ public:
     // the KV format and the experts' placement (a community row reads both); a dense model has no expert to spill
     std::string info_words() const override {
         const std::string kv = m_.kv_type() == KvType::F8 ? "kv=fp8" : "kv=fp16";
+        const uint64_t tables = m_.embedding_bytes() + m_.layer_table_bytes();
+        const uint64_t in_ram = (m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + (m_.layer_table_in_ram() ? m_.layer_table_bytes() : 0);
         core::ExpertTier* t = m_.tier();
         return t ? "expert_slots=" + std::to_string(t->gpu_slots()) + " expert_slots_primary=" + std::to_string(t->slots()) +
                        " ram_experts_mib=" + std::to_string(t->ram_bytes() >> 20) + " " + kv + " " + program::spill_words(t->spill())
-                 : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + (m_.embedding_in_ram() ? 0 : m_.embedding_bytes())) +
-                       " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
-                       program::spill_words({});   // dense: the weights on the card and the embedding in RAM, as the dense stack reports
+                 : kv + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes() + tables - in_ram) +
+                       " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(in_ram) + " " +
+                       program::spill_words({});   // dense: the weights on the card and the token tables in RAM, as the dense stack reports
     }
 
     // A dense pack's weights as the server's map: each layer's projection bytes, all on the one card (a pack with routed
@@ -624,7 +633,7 @@ public:
     size_t running_bytes() const override {
         size_t n = 0;
         for (int l = 0; l < g_.n_layers; ++l)
-            if (g_.swa[(size_t) l]) {
+            if (g_.swa[(size_t) l] && g_.owns_kv(l)) {
                 const SegKv c = (size_t) l < caches_.size() ? caches_[(size_t) l] : SegKv{};
                 if (c.cs != 0) return (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
                 n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
@@ -638,7 +647,7 @@ public:
         if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "gemma4: a checkpoint past the session's position"};
         bool rings_done = false;
         for (int l = 0; l < g_.n_layers; ++l)
-            if (g_.swa[(size_t) l]) {
+            if (g_.swa[(size_t) l] && g_.owns_kv(l)) {
                 // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (two pieces at every
                 // position; the second is empty when the run does not wrap). Before the window fills, the cells of the
                 // negative positions are ones a later row writes before it reads them. Rings side by side in one range (the
@@ -683,7 +692,7 @@ public:
     size_t cells_bytes(int64_t positions) const override {
         size_t n = 0;
         for (int l = 0; l < g_.n_layers; ++l)
-            if (!g_.swa[(size_t) l]) n += (g_.shape(l).one ? 1 : 2) * (size_t) positions * cell_bytes(l);
+            if (!g_.swa[(size_t) l] && g_.owns_kv(l)) n += (g_.shape(l).one ? 1 : 2) * (size_t) positions * cell_bytes(l);
         return n;
     }
     // A full layer's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run (V alone when its keys
@@ -694,7 +703,7 @@ public:
         cudaStreamSynchronize(stream_);
         kv.clear();
         for (int l = 0; l < g_.n_layers; ++l) {
-            if (g_.swa[(size_t) l]) continue;
+            if (g_.swa[(size_t) l] || !g_.owns_kv(l)) continue;
             const LayerShape s = g_.shape(l);
             const size_t run = (size_t) positions * cell_bytes(l);
             core::ConversationKv k;
@@ -724,7 +733,7 @@ public:
         cudaStreamSynchronize(stream_);
         size_t i = 0;
         for (int l = 0; l < g_.n_layers; ++l) {
-            if (g_.swa[(size_t) l]) continue;
+            if (g_.swa[(size_t) l] || !g_.owns_kv(l)) continue;
             const LayerShape s = g_.shape(l);
             const size_t run = (size_t) positions * cell_bytes(l);
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
@@ -780,7 +789,8 @@ public:
     int64_t kv_bytes() const override {
         if (!pooled_.empty()) return (int64_t) pooled_.backing();
         int64_t n = 0;
-        for (int l = 0; l < g_.n_layers; ++l) n += (int64_t) (g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l));
+        for (int l = 0; l < g_.n_layers; ++l)
+            if (g_.owns_kv(l)) n += (int64_t) (g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l));
         return n;
     }
     size_t cells_bytes_layer(int l) const { return (g_.shape(l).one ? 1 : 2) * (size_t) m_.context() * cell_bytes(l); }
@@ -932,12 +942,22 @@ private:
         const int32_t* pos = x.io + x.R;
         bk::PdlScope pdl(true, true);
         embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+        const int64_t W = (int64_t) g_.n_layers * g_.n_pli;   // the layers' own inputs of a row
+        if (W > 0) {
+            wg::pack(x.x, E, E, rows, x.act, stream_);
+            product(m_.layer_proj(), x.pli, W, rows);
+            layer_inputs(m_.layer_table(), tok, rows, g_.n_layers, g_.n_pli, 1.f / std::sqrt((float) E), m_.layer_norm(), g_.rms_eps,
+                         std::sqrt((float) g_.n_pli), x.pli, stream_);
+        }
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
         for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
             const LayerWeights& w = m_.layer(l);
             const LayerShape& s = w.sh;
             const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd;
-            {
+            const bool own = g_.owns_kv(l);
+            if (!own) {
+                product(w.q, x.q, qd, rows);
+            } else {
                 wg::Call c;
                 c.fmt = wg::Format::F8;
                 c.K = E;
@@ -956,11 +976,11 @@ private:
             p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = g_.rms_eps;
             p.sh = s;
             p.kv_type = m_.kv_type();
-            p.q_out = x.qp;
+            p.q_out = x.qp, p.q_only = !own;
             p.kv = kv_segs(l);
             attn_prep(p, rows, stream_);
             Attn a;
-            a.q = x.qp, a.pos = pos, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m_.kv_type();
+            a.q = x.qp, a.pos = pos, a.k_norm = m_.layer(g_.kv_source(l)).k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m_.kv_type();
             a.kv = p.kv;
             a.max_keys = s.window > 0 ? s.window : full_keys;
             a.scratch = x.attn_scr;
@@ -999,6 +1019,14 @@ private:
                                           x.xq, x.ex_scr, x.ex_rows, stream_);
                 if (off) ex.merge(l, rows, x.ids, x.ex_rows, stream_);
                 fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+            }
+            if (W > 0) {   // the MLP's residual, then the layer's own input of each token gated into it
+                add_norm(x.x, x.mlp, w.post_ffw, g_.rms_eps, rows, E, stream_);
+                wg::pack(x.x, E, E, rows, x.act, stream_);
+                product(w.pli_gate, x.g, W, rows);
+                gelu_pack(x.g, x.pli + (size_t) l * g_.n_pli, rows, g_.n_pli, W, g_.n_pli, x.act, stream_);
+                product(w.pli_proj, x.mlp, E, rows);
+                fe.n_post = w.pli_norm;
             }
             if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
                 fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;

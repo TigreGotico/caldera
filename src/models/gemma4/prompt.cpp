@@ -16,6 +16,8 @@
 #include "models/gemma4/model.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::gemma4 {
 
@@ -51,7 +53,9 @@ void PromptPath::layout(Carve& c, const Geometry& g, int64_t F, bool mlp_nvfp4, 
     io_ = c.take<int32_t>(2 * C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E), xn_ = c.take<float>(C * E);
     q_ = c.take<float>(C * qmax), qp_ = c.take<float>(C * qmax), k_ = c.take<float>(C * kmax), v_ = c.take<float>(C * kmax);
-    g_ = c.take<float>(C * (size_t) F), u_ = c.take<float>(C * (size_t) F);
+    const size_t G = (size_t) gate_width(g, F);
+    g_ = c.take<float>(C * G), u_ = c.take<float>(C * G);
+    pli_ = g.n_pli > 0 ? c.take<float>(C * (size_t) g.n_layers * g.n_pli) : nullptr;
     act_ = c.take<uint8_t>(fp8::act_bytes((int64_t) C, (int64_t) std::max({E, qmax, (size_t) F})));
     if (mlp_nvfp4) a4m_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, (size_t) F))), gsm_ = c.take<float>(C);
     size_t one = 0;   // a full layer's cache cell whose keys are its values
@@ -237,10 +241,18 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     const Geometry& g = m_->geo();
     stage(tokens, rows, pos0, st);
     embed_rows(m_->embedding(), io_, rows, g.n_embd, g.embed_scale, x_, st);
+    if (g.n_pli > 0) {
+        const int64_t E = g.n_embd, W = (int64_t) g.n_layers * g.n_pli;
+        fp8::quantize(x_, rows, E, E, act_, st);
+        fp8::gemm(m_->layer_proj().w, W, E, m_->layer_proj().scale, act_, rows, pli_, W, fp8::Epilogue::Store, st);
+        layer_inputs(m_->layer_table(), io_, rows, g.n_layers, g.n_pli, 1.f / std::sqrt((float) E), m_->layer_norm(), g.rms_eps,
+                     std::sqrt((float) g.n_pli), pli_, st);
+    }
     layers(rows, pos0, false, caches, st, paced);
 }
 
 void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
+    if (m_->geo().n_pli > 0) throw std::runtime_error("a model with its layers' own inputs reads no pictures");
     stage(nullptr, rows, pos0, st);
     cudaMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
     layers(rows, pos0, true, caches, st);
@@ -269,15 +281,16 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
         fp8::rms_norm_quantize(x_, w.attn_norm, eps, rows, E, act_, nullptr, st);
         const fp8::Segment qkv[3] = {{w.q.w, w.q.rows, w.q.scale, q_, qd}, {w.k.w, w.k.rows, w.k.scale, k_, kd},
                                      {w.v.w, w.v.rows, w.v.scale, v_, kd}};
-        fp8::gemm_segmented(qkv, s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
+        const bool own = g.owns_kv(l);
+        fp8::gemm_segmented(qkv, !own ? 1 : s.one ? 2 : 3, E, act_, rows, fp8::Epilogue::Store, st);
         Prep p;
         p.q = q_, p.k = k_, p.v = v_, p.ldq = qd, p.ldk = kd, p.ldv = kd, p.pos = pos;
         p.q_norm = w.q_norm, p.k_norm = w.k_norm, p.rope = w.rope, p.eps = eps, p.sh = s, p.kv_type = m.kv_type();
-        p.q_out = qp_;
+        p.q_out = qp_, p.q_only = !own;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = w.k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
+        a.q = qp_, a.pos0 = pos0, a.span = span, a.k_norm = m.layer(g.kv_source(l)).k_norm, a.rope = w.rope, a.sh = s, a.kv_type = m.kv_type();
         a.kv = caches[(size_t) l];
         if (s.one) {   // its keys rotated once into fp16, read in place with the values
             const bool f8 = m.kv_type() == KvType::F8;
@@ -293,7 +306,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             if (!f8 || !is_gfx12)
 #endif
             {
-                derive_keys(a.kv, w.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
+                derive_keys(a.kv, a.k_norm, w.rope, s, m.kv_type(), pos0 + rows, k16_, f8 ? v16_ : nullptr, st);
                 a.kv = {k16_, f8 ? v16_ : a.kv.k, a.kv.cap, 0, f8 ? 0 : a.kv.cs};
                 a.sh.one = false;
                 a.kv_type = KvType::F16;
@@ -367,6 +380,15 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
                 if (l + 2 < g.n_layers) issue(l + 2);
             }
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+        }
+        if (g.n_pli > 0) {   // the MLP's residual, then the layer's own input of each token gated into it
+            const int64_t W = (int64_t) g.n_layers * g.n_pli;
+            add_norm(x_, mlp_, w.post_ffw, eps, rows, E, st);
+            fp8::quantize(x_, rows, E, E, act_, st);
+            fp8::gemm(w.pli_gate.w, g.n_pli, E, w.pli_gate.scale, act_, rows, g_, W, fp8::Epilogue::Store, st);
+            fp8::gelu_mul_quantize(g_, pli_ + (size_t) l * g.n_pli, rows, g.n_pli, g.n_pli, W, act_, st);
+            fp8::gemm(w.pli_proj.w, E, g.n_pli, w.pli_proj.scale, act_, rows, mlp_, E, fp8::Epilogue::Store, st);
+            fe.n_post = w.pli_norm;
         }
         ffn_end(fe, rows, E, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);

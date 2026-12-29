@@ -1,9 +1,11 @@
-"""Tests for checkpoint_gemma4.py's vision tower (the pack's vision/mmproj) on a tiny synthetic checkpoint shaped as
-Google's release: one block of the gemma4_vision tower, its position tables, standardisation and embedding projection.
+"""Tests for checkpoint_gemma4.py on tiny synthetic checkpoints shaped as Google's releases: the vision tower (the pack's
+vision/mmproj: one block of the gemma4_vision tower, its position tables, standardisation and embedding projection), and
+the text model's per-layer inputs and shared keys (E4B).
 
     python3 tools/convert/test_checkpoint_gemma4.py
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_gemma4.py'"""
 import json
+import multiprocessing
 import sys
 import tempfile
 import unittest
@@ -130,6 +132,67 @@ class VisionTower(unittest.TestCase):
     def test_clipped_linears_are_refused(self):
         with self.assertRaisesRegex(S.ConvertError, "use_clipped_linears"):
             build({"vision_cfg": {"use_clipped_linears": True}})
+
+
+class PerLayerInputs(unittest.TestCase):
+    """Six layers (window, full) x 3, the last two reading the keys of the last window and the last full layer before them."""
+    H, FF, NQ, NKV, HD, HDF, PLI, V, L, SHARED = 128, 200, 2, 1, 64, 128, 128, 40, 6, 2
+
+    def checkpoint(self, d: Path, cfg: dict | None = None, extra: dict | None = None):
+        P, kinds = G.TEXT, ["sliding_attention", "full_attention"] * 3
+        sh = {P + "embed_tokens.weight": (self.V, self.H), P + "norm.weight": (self.H,),
+              P + "embed_tokens_per_layer.weight": (self.V, self.L * self.PLI),
+              P + "per_layer_model_projection.weight": (self.L * self.PLI, self.H),
+              P + "per_layer_projection_norm.weight": (self.PLI,)}
+        for l, kind in enumerate(kinds):
+            hd, b = self.HD if kind == "sliding_attention" else self.HDF, f"{P}layers.{l}."
+            sh |= {b + "self_attn.q_proj.weight": (self.NQ * hd, self.H), b + "self_attn.o_proj.weight": (self.H, self.NQ * hd),
+                   b + "self_attn.k_proj.weight": (self.NKV * hd, self.H), b + "self_attn.v_proj.weight": (self.NKV * hd, self.H),
+                   b + "self_attn.q_norm.weight": (hd,), b + "self_attn.k_norm.weight": (hd,),
+                   b + "mlp.gate_proj.weight": (self.FF, self.H), b + "mlp.up_proj.weight": (self.FF, self.H),
+                   b + "mlp.down_proj.weight": (self.H, self.FF), b + "layer_scalar": (1,),
+                   b + "per_layer_input_gate.weight": (self.PLI, self.H), b + "per_layer_projection.weight": (self.H, self.PLI)}
+            sh |= {b + k + "_layernorm.weight": (self.H,) for k in ("input", "post_attention", "pre_feedforward", "post_feedforward")}
+            sh[b + "post_per_layer_input_norm.weight"] = (self.H,)
+        sh.update(extra or {})
+        self.v = {k: bf16_values(s) for k, s in sh.items()}
+        write_safetensors(d / "model-00001-of-00001.safetensors", {
+            k: ("BF16", sh[k], (x.view(np.uint32) >> 16).astype("<u2").tobytes()) for k, x in self.v.items()})
+        tc = {"model_type": "gemma4_text", "hidden_size": self.H, "intermediate_size": self.FF, "num_hidden_layers": self.L,
+              "vocab_size": self.V, "vocab_size_per_layer_input": self.V, "layer_types": kinds, "head_dim": self.HD,
+              "global_head_dim": self.HDF, "num_attention_heads": self.NQ, "num_key_value_heads": self.NKV,
+              "num_global_key_value_heads": None, "hidden_size_per_layer_input": self.PLI, "num_kv_shared_layers": self.SHARED}
+        (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc | (cfg or {})}))
+        return C.Checkpoint(d)
+
+    def test_a_sharing_layer_has_no_keys_of_its_own(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = G.Plan(self.checkpoint(Path(d)), None).tensors
+        for l in range(self.L):
+            for k in ("attn_k.weight", "attn_v.weight", "attn_k_norm.weight"):
+                self.assertEqual(f"blk.{l}.{k}" in t, l < self.L - self.SHARED, f"blk.{l}.{k}")
+            self.assertEqual((t[f"blk.{l}.inp_gate.weight"].ne, t[f"blk.{l}.proj.weight"].ne),
+                             ([self.H, self.PLI], [self.PLI, self.H]))
+        self.assertEqual(t["per_layer_token_embd.weight"].ne, [self.L * self.PLI, self.V])
+
+    def test_the_token_tables(self):
+        with tempfile.TemporaryDirectory() as d, multiprocessing.Pool(1) as pool:
+            plan = G.Plan(self.checkpoint(Path(d)), None)
+            embd = b"".join(plan.chunks("token_embd.weight", pool))
+            pli = b"".join(plan.chunks("per_layer_token_embd.weight", pool))
+            self.assertEqual(embd, plan.float_bytes("token_embd.weight"))
+            self.assertEqual(len(pli), plan.tensors["per_layer_token_embd.weight"].expected_bytes())
+        want = self.v[G.TEXT + "embed_tokens_per_layer.weight"].reshape(-1, 32)
+        got = S.q8_0_values(np.frombuffer(pli, np.uint8)).reshape(-1, 32)
+        step = np.abs(want).max(axis=1, keepdims=True) / 127
+        self.assertLess(float((np.abs(got - want) / step).max()), 0.6)   # half a step, and the scale's own fp16 rounding
+
+    def test_what_the_engine_does_not_run_is_refused(self):
+        for cfg, extra, what in (({"num_kv_shared_layers": 6}, None, "that has none"),
+                                 ({"vocab_size_per_layer_input": 8}, None, "another vocabulary"),
+                                 ({}, {G.TEXT + "layers.0.extra.weight": (1,)}, "no pack counterpart")):
+            with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(S.ConvertError, what):
+                G.Plan(self.checkpoint(Path(d), cfg, extra), None)
 
 
 if __name__ == "__main__":

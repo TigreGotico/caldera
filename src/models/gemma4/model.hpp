@@ -38,6 +38,8 @@ struct LayerWeights {
     const float *attn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *post_attn = nullptr;
     const float *ffn_norm = nullptr, *post_ffw = nullptr, *scalar = nullptr;
     Mat q, k, v, o, gate, up, down;       ///< v empty on a layer whose keys are its values; the MLP's three FP8 or NVFP4
+    Mat pli_gate, pli_proj;               ///< the layer's own input of each token: its gate and its way back (with n_pli)
+    const float* pli_norm = nullptr;
     // the experts (a layer with experts; core::ExpertTier keeps their blobs, experts.hpp their tables)
     const float *post_ffw1 = nullptr, *post_ffw2 = nullptr, *pre_ffw2 = nullptr;
     const float* router = nullptr;        ///< F32 [n_expert][n_embd], its input scale folded in
@@ -89,6 +91,11 @@ public:
     bool mxfp8_experts() const { return mxfp8_experts_; }   ///< some layer's experts are MXFP8
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
     const uint16_t* embedding() const { return embd_dev_; }   ///< BF16 [n_vocab][n_embd], mapped host memory or VRAM fallback
+    /// With n_pli: the tokens' own values of every layer, Q8_0 [n_vocab][n_layers * n_pli] (as embedding()), the projection
+    /// of a token's embedding to the same width, and its norm.
+    const uint8_t* layer_table() const { return pli_dev_; }
+    const Mat& layer_proj() const { return pli_proj_; }
+    const float* layer_norm() const { return pli_norm_; }
     const Mat& head() const { return head_; }               ///< rows n_vocab, a scale per row
     const float* output_norm() const { return output_norm_; }
     const float* ones() const { return ones_; }               ///< [n_embd] of 1: the router input's unweighted norm
@@ -121,7 +128,9 @@ public:
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's projection and head bytes (the load log's figure)
     uint64_t embedding_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_embd * 2; }   ///< the BF16 token embedding
+    uint64_t layer_table_bytes() const { return (uint64_t) pack_.geo.n_vocab * pack_.geo.n_layers * pack_.geo.n_pli / 32 * 34; }
     bool embedding_in_ram() const { return embd_host_ != nullptr; }
+    bool layer_table_in_ram() const { return pli_host_ != nullptr; }
     /// Some routed expert is off the card: a window's pairs then fit the host hand-off (kMoePairs) and a prompt stages the
     /// experts through the tier, so windows stay at kRows rows and prompt chunks read between windows.
     bool experts_off() const;
@@ -170,6 +179,9 @@ private:
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
     uint16_t* embd_host_ = nullptr;          ///< pinned, mapped
     uint16_t* embd_dev_ = nullptr;
+    uint8_t *pli_host_ = nullptr, *pli_dev_ = nullptr;   ///< as embd_host_, embd_dev_
+    Mat pli_proj_;
+    float* pli_norm_ = nullptr;
     Mat head_;
     float* output_norm_ = nullptr;
     float* ones_ = nullptr;
@@ -195,6 +207,8 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv);
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, bool pooled,
                       int sessions);
+/// Floats a row of the gate's and up's outputs takes: the MLP's inner width, or the layers' own inputs' when that is more.
+int64_t gate_width(const Geometry& g, int64_t n_ff_pad);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets);
 

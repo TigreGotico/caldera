@@ -25,6 +25,8 @@ struct Geometry {
     bool k_eq_v = false;
     float rms_eps = 1e-6f, rope_base = 1e6f, rope_base_swa = 1e4f, partial_rotary = 1.f, softcap = 0.f, embed_scale = 1.f;
     int n_expert = 0, n_used = 0, n_ff_exp = 0;   ///< 0 experts: a dense model
+    int n_pli = 0;                                ///< the width of a layer's own input of each token; 0: none
+    int n_kv_shared = 0;                          ///< the last layers read the keys and values of an earlier layer
     int image_token = -1;
     int image_cells = 0;                          ///< the rows a picture becomes at most (vision_config.default_output_length)
     int64_t context_length = 0;
@@ -32,6 +34,15 @@ struct Geometry {
     DrafterGeometry drafter;
 
     bool moe() const { return n_expert > 0; }
+    /// The layer whose keys and values layer l reads: itself, or for a sharing layer the last of its kind before them all.
+    int kv_source(int l) const {
+        const int own = n_layers - n_kv_shared;
+        if (l < own) return l;
+        int s = own - 1;
+        while (s >= 0 && swa[(size_t) s] != swa[(size_t) l]) --s;
+        return s;
+    }
+    bool owns_kv(int l) const { return l < n_layers - n_kv_shared; }
     /// Layer l's attention shape: a window layer rotates every pair; a full layer the partial factor's share, and with
     /// k_eq_v keeps one cache.
     LayerShape shape(int l) const {

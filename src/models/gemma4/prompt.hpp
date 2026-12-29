@@ -68,7 +68,8 @@ private:
     int32_t* io_ = nullptr;            // device: the same
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
-    float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
+    float *g_ = nullptr, *u_ = nullptr;                                       // [C][gate_width]
+    float* pli_ = nullptr;                                                    // the layers' own inputs [C][n_layers * n_pli]
     void* act_ = nullptr;                                                     // FP8 activations
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]

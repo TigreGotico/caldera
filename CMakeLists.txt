@@ -3683,3 +3683,6 @@ if(BUILD_TESTING)
 
   endif()
 endif()
+if(BASALT_BACKEND STREQUAL "HIP")
+  set_source_files_properties(src/models/gemma4/kernels/kernels_parity.cpp PROPERTIES LANGUAGE HIP)
+endif()

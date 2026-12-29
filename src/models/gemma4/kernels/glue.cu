@@ -7,6 +7,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -65,6 +66,28 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint16_t* table, 
     const uint16_t* row = table + (size_t) tokens[r] * width;
     for (int i = threadIdx.x; i < width; i += kThreads)
         out[(size_t) r * width + i] = __uint_as_float((uint32_t) row[i] << 16) * scale;
+}
+
+// grid (layer, row): a layer's values of the row's projection normed, the token's own added. A warp reads the 34 bytes of a
+// Q8_0 block (an fp16 scale, 32 codes) as halfwords: the table may be host memory, where each read is a bus transaction.
+__global__ void __launch_bounds__(kThreads) layer_inputs_kernel(const uint8_t* table, const int32_t* __restrict__ tokens,
+                                                                int n_layers, int width, float scale, const float* __restrict__ w,
+                                                                float eps, float table_scale, float* __restrict__ x) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int l = blockIdx.x, r = blockIdx.y, i = threadIdx.x;
+    const size_t values = (size_t) n_layers * width;
+    float* row = x + (size_t) r * values + (size_t) l * width;
+    float ss = 0.f;
+    for (int c = i; c < width; c += kThreads) ss += row[c] * scale * (row[c] * scale);
+    const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
+    const uint8_t* own = table + ((size_t) tokens[r] * values + (size_t) l * width) / 32 * 34;
+    for (int c = i; c < width; c += kThreads) {
+        const auto* b = reinterpret_cast<const uint16_t*>(own + (size_t) (c / 32) * 34);
+        const int k = c % 32, code = (int8_t) (b[1 + k / 2] >> (k % 2 * 8));
+        const float t = __half2float(__ushort_as_half(b[0])) * (float) code * table_scale;
+        row[c] = (row[c] * scale * inv * w[c] + t) * 0.70710678118654752f;
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
@@ -246,6 +269,15 @@ void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int widt
     if (rows <= 0) return;
     bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table, tokens, width, scale, out);
     check("embed_rows");
+}
+
+void layer_inputs(const uint8_t* table, const int32_t* tokens, int rows, int n_layers, int width, float scale, const float* w,
+                  float eps, float table_scale, float* x, void* stream) {
+    if (rows <= 0) return;
+    if (width % 32) throw std::invalid_argument("gemma4 layer_inputs: a width not a multiple of 32");
+    bk::launch_pdl(layer_inputs_kernel, dim3((unsigned) n_layers, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table,
+                   tokens, n_layers, width, scale, w, eps, table_scale, x);
+    check("layer_inputs");
 }
 
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
