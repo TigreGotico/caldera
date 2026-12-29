@@ -3687,3 +3687,6 @@ if(BUILD_TESTING)
 
   endif()
 endif()
+if(BASALT_BACKEND STREQUAL "HIP")
+  set_source_files_properties(src/models/inkling2/kernels/experts_parity.cpp src/models/inkling2/kernels/prompt_parity.cpp src/models/inkling2/kernels/kernels_parity.cpp PROPERTIES LANGUAGE HIP)
+endif()
