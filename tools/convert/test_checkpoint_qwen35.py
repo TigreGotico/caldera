@@ -682,7 +682,7 @@ class Qwen35RefusalTest(unittest.TestCase):
 
     def test_other_gdn_geometry(self):
         with self.assertRaisesRegex(S.ConvertError, "GDN head geometry"):
-            self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=32))
+            self.plan(edit=lambda c: c["text_config"].update(linear_num_value_heads=24))
 
     def test_wrong_model_type(self):
         with self.assertRaisesRegex(S.ConvertError, "qwen3_5_text"):
@@ -722,7 +722,7 @@ class Qwen35RefusalTest(unittest.TestCase):
                           VOCAB, None, 0, S.GDN_V_HEADS))
             self.assertIsInstance(bad, str)
 
-    def test_bf16_mlp_weight_is_refused(self):
+    def test_bf16_mlp_weight_becomes_q8(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             fx = Fixture(d)
@@ -732,8 +732,9 @@ class Qwen35RefusalTest(unittest.TestCase):
                 fx.tens.pop(base + side, None)
             fx.bf(k, (FF, H))
             write_safetensors(d / "model-00001-of-00001.safetensors", fx.tens)
-            with self.assertRaisesRegex(S.ConvertError, "NVFP4 codes are U8"):
-                Q.Plan(C.Checkpoint(d))
+            plan = Q.Plan(C.Checkpoint(d))
+            self.assertEqual(plan.tensors["blk.0.ffn_gate.weight"].form, "Q8")
+            self.assertEqual(plan.tensors["blk.0.ffn_up.weight"].form, "FP4")
 
     @needs_regex
     def test_scalar_base_model_and_single_nvfp4_decode(self):
