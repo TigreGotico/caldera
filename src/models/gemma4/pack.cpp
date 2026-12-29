@@ -67,6 +67,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         g.n_used = (int) num("expert_used_count");
         g.n_ff_exp = (int) num("expert_feed_forward_length");
     }
+    if (opt("embedding_length_per_layer_input")) g.n_pli = (int) num("embedding_length_per_layer_input");
+    if (opt("attention.shared_kv_layers")) g.n_kv_shared = (int) num("attention.shared_kv_layers");
     if (opt("assistant.block_count")) {
         DrafterGeometry& d = g.drafter;
         d.present = true;
@@ -97,6 +99,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
     }
+    if (g.n_pli < 0 || g.n_pli % 128 || (g.n_pli > 0 && g.moe()) || g.n_kv_shared < 0 || g.n_kv_shared >= g.n_layers) {
+        err = path + ": per-layer inputs or shared keys this engine does not run (a dense model, inputs of 128s, a layer with keys of its own)";
+        return false;
+    }
+    for (int l = 0; l < g.n_layers; ++l)
+        if (g.kv_source(l) < 0) {
+            err = path + ": layer " + std::to_string(l) + " shares the keys of a kind of layer that has none";
+            return false;
+        }
     if (g.moe() && (g.n_expert > 256 || g.n_used > 16 || g.n_ff_exp % 64)) {
         err = path + ": a Gemma 4 expert layout this engine does not run (up to 256 experts, 16 a token, widths of 64s)";
         return false;
