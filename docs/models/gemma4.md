@@ -15,7 +15,7 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
 | 26B A4B | `google/gemma-4-26B-A4B-it`, `-assistant` | 30 (25, 5) | 2,816, 2,112 + 128 experts of 704, top 8 | 17.2 GiB with vision (16.0 without) |
 | 31B | `google/gemma-4-31B-it`, `-assistant` | 60 (50, 10) | 5,376, 21,504 | 24.3 GiB with `--mlp-nvfp4`, vision included |
 | 12B | `google/gemma-4-12B-it`, `-assistant` | 48 (40, 8) | 3,840, 15,360 | 13.4 GiB, text only |
-| E4B | `google/gemma-4-E4B-it`, none | 42 (35, 7) | 2,560, 10,240 | 8.4 GiB (2.8 GiB of it the per-layer token table), text only |
+| E4B | `google/gemma-4-E4B-it`, none (its `-assistant` has an ordered head, which the converter refuses) | 42 (35, 7) | 2,560, 10,240 | 8.4 GiB (2.8 GiB of it the per-layer token table), text only |
 
 - Routed experts: NVFP4 rounded once from BF16, the router's per-expert scale folded into each expert's down scale. The layers
   `--experts-mxfp8` names hold MXFP8 instead (E4M3, a power-of-two scale per 32 values, the per-expert scale folded into the
@@ -46,7 +46,8 @@ The `gemma4` architecture (code in `src/models/gemma4`):
   top-k renormalised), each part post-normed, then the sum normed into the residual and scaled by the layer's scalar.
 - **Per-layer inputs (E4B):** each token has 256 values of its own for every layer: a table row plus a projection of its
   embedding. After the feed-forward a layer gates its values with the residual (GELU) and projects them back into it. The table
-  stays in RAM beside the token embedding; the card reads a token's row through mapped memory.
+  stays in RAM beside the token embedding, and the card reads a token's row through mapped memory; when the RAM cannot be
+  pinned it goes on the card.
 - **Shared keys (E4B):** the last 18 layers compute queries only and read the keys and values of the last window and the last
   full layer before them, so they take no cache memory.
 - **Head:** the final norm, the tied embedding, the logit softcap.

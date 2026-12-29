@@ -353,7 +353,6 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             !mat(b + "ffn_up", n_ff_pad_, E, reads, file, w.up, err, false, mlp_nvfp4_) ||
             !mat(b + "ffn_down", E, n_ff_pad_, reads, file, w.down, err, false, mlp_nvfp4_))
             return fail(err);
-        layer_bytes_.push_back(weight_bytes_ - before);
         if (!(w.attn_norm = S("attn_norm.weight", (uint64_t) E)) || !(w.q_norm = S("attn_q_norm.weight", (uint64_t) w.sh.hd)) ||
             (g.owns_kv(l) && !(w.k_norm = S("attn_k_norm.weight", (uint64_t) w.sh.hd))) || !(w.post_attn = S("post_attention_norm.weight", (uint64_t) E)) ||
             !(w.ffn_norm = S("ffn_norm.weight", (uint64_t) E)) || !(w.post_ffw = S("post_ffw_norm.weight", (uint64_t) E)) ||
@@ -362,6 +361,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         if (g.n_pli > 0 && (!mat(b + "inp_gate", g.n_pli, E, reads, file, w.pli_gate, err) ||
                             !mat(b + "proj", E, g.n_pli, reads, file, w.pli_proj, err) || !(w.pli_norm = S("post_norm.weight", (uint64_t) E))))
             return fail(err);
+        layer_bytes_.push_back(weight_bytes_ - before);
         if (!g.moe()) continue;
         if (!(w.post_ffw1 = S("post_ffw_norm_1.weight", (uint64_t) E)) || !(w.post_ffw2 = S("post_ffw_norm_2.weight", (uint64_t) E)) ||
             !(w.pre_ffw2 = S("pre_ffw_norm_2.weight", (uint64_t) E)) ||
@@ -491,10 +491,14 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         std::snprintf(ex, sizeof ex, ", experts (%s) %.2f GiB on the card (%lld of %d a layer), %.2f GiB in RAM", fmt.c_str(),
                       (double) experts / (double) kGiB, (long long) (tier_->gpu_slots() / g.n_layers), g.n_expert,
                       (double) tier_->ram_bytes() / (double) kGiB);
-    basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
+    char pli[80] = "";
+    if (g.n_pli > 0)
+        std::snprintf(pli, sizeof pli, ", the layers' token table %.2f GiB in %s", (double) layer_table_bytes() / (double) kGiB,
+                      layer_table_in_ram() ? "RAM" : "VRAM");
+    basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s%s; context "
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
-                      (double) (embedding_bytes() + layer_table_bytes()) / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
+                      (double) embedding_bytes() / (double) kGiB, embd_host_ ? "RAM" : "VRAM", pli,
                       (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
     return {};
 }
