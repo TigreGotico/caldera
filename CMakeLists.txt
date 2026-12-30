@@ -1794,6 +1794,10 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(reply_seed_test PROPERTIES TIMEOUT 600)
 endif()
 
+add_executable(gqa_prompt128_parity tests/kernels/gqa_prompt128_parity.cpp)
+target_link_libraries(gqa_prompt128_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME gqa_prompt128_parity COMMAND gqa_prompt128_parity)
+set_tests_properties(gqa_prompt128_parity PROPERTIES SKIP_RETURN_CODE 77)
 if(BASALT_BACKEND STREQUAL "CUDA")
 # the route tail skip against a plain CPU rule: which entries it drops over random windows, tables and ranks at each MoE
 # model's geometry (GPU, synthetic, no model; --bench times the window kernel)
